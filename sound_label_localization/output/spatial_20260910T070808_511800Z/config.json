@@ -1,0 +1,90 @@
+{
+  "config": {
+    "seed": 17,
+    "batch_size": 64,
+    "epochs": 50,
+    "patience": 10,
+    "lr": 0.0001,
+    "weight_decay": 0.0001,
+    "workers": 0,
+    "dropout": 0.2,
+    "augmentation": false
+  },
+  "feature": {
+    "version": 1,
+    "sample_rate": 16000,
+    "samples": 32000,
+    "n_fft": 512,
+    "win_length": 400,
+    "hop_length": 160,
+    "n_mels": 64,
+    "f_min": 50.0,
+    "f_max": 7800.0,
+    "dynamic_range_db": 80.0,
+    "ild_clip_db": 30.0,
+    "eps": 1e-10
+  },
+  "model": {
+    "channels": [
+      32,
+      64,
+      64,
+      96,
+      128,
+      192,
+      192
+    ],
+    "dropout": 0.2
+  },
+  "classes": [
+    "speech",
+    "dog_bark",
+    "alarm",
+    "knock",
+    "footsteps",
+    "running_water",
+    "engine",
+    "typing"
+  ],
+  "angles": [
+    -80,
+    -65,
+    -55,
+    -45,
+    -40,
+    -35,
+    -30,
+    -25,
+    -20,
+    -15,
+    -10,
+    -5,
+    0,
+    5,
+    10,
+    15,
+    20,
+    25,
+    30,
+    35,
+    40,
+    45,
+    55,
+    65,
+    80
+  ],
+  "feature_key": "96a6cee58c711f18",
+  "network_mmac": 68.20832,
+  "parameters": 147713,
+  "mac_scope": "Conv2d/Linear only; preprocessing and elementwise operations excluded",
+  "environment": {
+    "python": "3.10.21 (main, Aug 27 2026, 14:42:07) [GCC 14.3.0]",
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+    "torch": "2.14.0+cu130",
+    "numpy": "2.2.6",
+    "pandas": "2.3.3",
+    "matplotlib": "3.10.9",
+    "device": "cuda",
+    "cuda": "13.0"
+  }
+}

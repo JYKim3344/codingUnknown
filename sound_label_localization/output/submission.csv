@@ -63,7 +63,7 @@ test_260909634,alarm,30
 test_260912886,alarm,-80
 test_260909227,alarm,80
 test_260911501,typing,-35
-test_260913093,speech,30
+test_260913093,speech,25
 test_260912013,alarm,-20
 test_260913627,alarm,65
 test_260911778,knock,-40
@@ -126,7 +126,7 @@ test_260909299,footsteps,-65
 test_260912039,footsteps,-55
 test_260913917,footsteps,-20
 test_260912663,speech,25
-test_260909371,knock,15
+test_260909371,knock,20
 test_260910876,engine,-80
 test_260910185,running_water,15
 test_260909559,alarm,25
@@ -234,7 +234,7 @@ test_260911416,alarm,20
 test_260910714,running_water,-35
 test_260913071,running_water,20
 test_260912939,speech,5
-test_260909181,footsteps,40
+test_260909181,engine,40
 test_260911742,knock,-30
 test_260911986,footsteps,-40
 test_260913246,alarm,5
@@ -313,7 +313,7 @@ test_260909240,alarm,15
 test_260911006,speech,-80
 test_260911361,engine,25
 test_260909806,alarm,65
-test_260913335,typing,5
+test_260913335,footsteps,5
 test_260910352,footsteps,-15
 test_260912035,dog_bark,-30
 test_260912645,knock,-5
@@ -344,12 +344,12 @@ test_260909252,typing,-10
 test_260912355,typing,-80
 test_260909379,running_water,65
 test_260909410,footsteps,30
-test_260909828,engine,0
+test_260909828,engine,5
 test_260912947,running_water,-80
 test_260911494,engine,20
 test_260912245,dog_bark,-5
 test_260911102,engine,15
-test_260909140,knock,35
+test_260909140,knock,40
 test_260911322,speech,40
 test_260911108,dog_bark,20
 test_260913292,engine,15
@@ -402,7 +402,7 @@ test_260910188,dog_bark,40
 test_260911790,knock,-15
 test_260912936,typing,10
 test_260912155,engine,-45
-test_260912932,typing,-80
+test_260912932,typing,-25
 test_260913602,running_water,45
 test_260909212,speech,20
 test_260912025,engine,-35
@@ -464,7 +464,7 @@ test_260912092,running_water,20
 test_260912395,knock,20
 test_260912059,engine,-15
 test_260909405,alarm,-40
-test_260909289,typing,20
+test_260909289,typing,25
 test_260909601,typing,-10
 test_260910360,speech,-15
 test_260912267,alarm,-30
@@ -494,7 +494,7 @@ test_260910214,running_water,0
 test_260911405,alarm,-20
 test_260912568,running_water,-55
 test_260911738,speech,-20
-test_260909095,speech,-25
+test_260909095,knock,-25
 test_260913958,typing,35
 test_260910866,alarm,25
 test_260912349,speech,5
@@ -512,7 +512,7 @@ test_260909157,engine,40
 test_260913354,knock,45
 test_260913536,engine,65
 test_260909513,footsteps,80
-test_260912953,dog_bark,55
+test_260912953,dog_bark,45
 test_260911324,alarm,55
 test_260910847,alarm,-25
 test_260910995,knock,80
@@ -583,14 +583,14 @@ test_260910794,typing,-80
 test_260913862,engine,-20
 test_260910100,knock,-20
 test_260912020,footsteps,-30
-test_260910258,alarm,-55
+test_260910258,running_water,-55
 test_260912380,typing,-5
 test_260913141,engine,35
 test_260913128,alarm,5
 test_260909126,typing,0
 test_260913388,footsteps,65
 test_260912192,footsteps,-55
-test_260913898,speech,25
+test_260913898,alarm,25
 test_260909998,knock,-30
 test_260913631,typing,65
 test_260909414,engine,80
@@ -691,7 +691,7 @@ test_260912827,typing,0
 test_260910372,speech,-5
 test_260909695,alarm,15
 test_260911547,engine,40
-test_260909169,engine,20
+test_260909169,engine,-65
 test_260912854,footsteps,-45
 test_260910765,typing,25
 test_260912857,engine,80
@@ -700,7 +700,7 @@ test_260913645,knock,-65
 test_260909931,knock,80
 test_260910699,typing,-40
 test_260912948,footsteps,20
-test_260911697,footsteps,-20
+test_260911697,knock,-20
 test_260911081,engine,-35
 test_260911754,knock,-65
 test_260910762,engine,0
@@ -799,7 +799,7 @@ test_260909896,alarm,-80
 test_260909711,footsteps,20
 test_260913956,alarm,0
 test_260909682,alarm,15
-test_260911443,footsteps,0
+test_260911443,footsteps,5
 test_260913753,dog_bark,-55
 test_260912458,speech,55
 test_260909774,engine,-20
@@ -874,7 +874,7 @@ test_260909176,engine,-15
 test_260913914,running_water,55
 test_260909492,alarm,-40
 test_260909066,speech,20
-test_260913433,knock,-40
+test_260913433,footsteps,-40
 test_260912969,engine,-25
 test_260913151,footsteps,55
 test_260913561,speech,40
@@ -897,7 +897,7 @@ test_260912057,knock,-10
 test_260909656,running_water,55
 test_260912156,engine,-80
 test_260910545,footsteps,-20
-test_260911836,alarm,55
+test_260911836,alarm,45
 test_260913230,typing,-20
 test_260913000,speech,0
 test_260910814,dog_bark,-35
@@ -909,7 +909,7 @@ test_260912974,knock,20
 test_260910248,footsteps,5
 test_260912432,engine,45
 test_260913265,speech,65
-test_260913509,dog_bark,-65
+test_260913509,dog_bark,-30
 test_260910255,footsteps,45
 test_260910999,dog_bark,35
 test_260911661,alarm,80
@@ -957,7 +957,7 @@ test_260909918,typing,45
 test_260912413,running_water,-80
 test_260910610,running_water,-5
 test_260911680,speech,15
-test_260913364,alarm,0
+test_260913364,alarm,5
 test_260912073,running_water,-55
 test_260909309,footsteps,10
 test_260909183,running_water,55
@@ -1079,7 +1079,7 @@ test_260911119,engine,-20
 test_260910218,engine,5
 test_260913915,engine,-15
 test_260912338,alarm,-20
-test_260910614,speech,0
+test_260910614,dog_bark,0
 test_260910917,footsteps,-65
 test_260912725,running_water,-15
 test_260912049,knock,15
@@ -1107,7 +1107,7 @@ test_260910465,running_water,80
 test_260909831,engine,-20
 test_260912097,running_water,80
 test_260913366,running_water,35
-test_260909529,engine,-40
+test_260909529,engine,-45
 test_260911985,engine,40
 test_260911731,engine,-30
 test_260912792,typing,5
@@ -1162,11 +1162,11 @@ test_260912900,engine,25
 test_260913150,alarm,-40
 test_260913660,alarm,-10
 test_260913142,footsteps,-30
-test_260913770,dog_bark,-40
+test_260913770,dog_bark,-45
 test_260911816,running_water,35
 test_260913467,alarm,-35
 test_260911558,alarm,-40
-test_260909555,typing,-10
+test_260909555,alarm,-10
 test_260909580,alarm,-40
 test_260909785,running_water,5
 test_260911606,dog_bark,55
@@ -1202,7 +1202,7 @@ test_260911372,dog_bark,40
 test_260910313,running_water,20
 test_260911083,engine,20
 test_260909144,alarm,45
-test_260910948,typing,-40
+test_260910948,footsteps,-40
 test_260911381,running_water,-45
 test_260909174,running_water,25
 test_260909810,knock,-15
@@ -1231,7 +1231,7 @@ test_260912402,speech,-40
 test_260910570,dog_bark,65
 test_260912836,speech,65
 test_260909031,engine,-20
-test_260913276,knock,-30
+test_260913276,footsteps,-30
 test_260911000,alarm,15
 test_260909946,engine,-25
 test_260911885,dog_bark,55
@@ -1255,7 +1255,7 @@ test_260912751,running_water,-65
 test_260912625,knock,-55
 test_260913008,footsteps,0
 test_260911043,alarm,-20
-test_260911512,alarm,-20
+test_260911512,speech,-20
 test_260911434,footsteps,40
 test_260911859,engine,-80
 test_260913818,running_water,-80
@@ -1276,7 +1276,7 @@ test_260911188,alarm,20
 test_260909049,knock,30
 test_260909727,speech,-40
 test_260910772,typing,-45
-test_260910535,dog_bark,40
+test_260910535,dog_bark,45
 test_260909675,running_water,-65
 test_260909612,footsteps,65
 test_260911534,engine,55
@@ -1303,15 +1303,15 @@ test_260911902,knock,-25
 test_260913376,footsteps,0
 test_260911641,engine,5
 test_260911063,running_water,-20
-test_260912213,knock,-35
+test_260912213,footsteps,-35
 test_260911613,dog_bark,-40
-test_260909051,speech,-25
+test_260909051,engine,-25
 test_260910989,knock,-65
 test_260909829,typing,45
 test_260909386,engine,80
 test_260911762,typing,-20
 test_260910232,footsteps,20
-test_260911955,running_water,35
+test_260911955,engine,35
 test_260913957,footsteps,10
 test_260910401,speech,-10
 test_260913394,footsteps,-20
@@ -1396,7 +1396,7 @@ test_260913172,typing,40
 test_260912088,running_water,20
 test_260911459,speech,40
 test_260911194,knock,-25
-test_260912161,engine,45
+test_260912161,engine,55
 test_260910287,knock,-80
 test_260912633,engine,-15
 test_260911264,knock,-20
@@ -1428,7 +1428,7 @@ test_260911730,engine,-45
 test_260913625,typing,-25
 test_260911206,alarm,-20
 test_260911520,alarm,-80
-test_260909648,engine,35
+test_260909648,footsteps,35
 test_260910118,engine,-80
 test_260913474,speech,-20
 test_260910976,running_water,-15
@@ -1541,11 +1541,11 @@ test_260911400,engine,65
 test_260911800,engine,-5
 test_260910541,knock,80
 test_260909002,knock,10
-test_260913904,knock,25
+test_260913904,knock,30
 test_260909147,running_water,-15
 test_260910633,knock,-40
 test_260912935,alarm,-40
-test_260913699,speech,65
+test_260913699,dog_bark,65
 test_260909417,knock,-80
 test_260911693,engine,-40
 test_260911524,alarm,25
@@ -1781,7 +1781,7 @@ test_260912593,knock,20
 test_260910062,running_water,55
 test_260910288,running_water,-80
 test_260911567,knock,-55
-test_260912989,knock,-40
+test_260912989,knock,55
 test_260912069,knock,-30
 test_260909478,engine,0
 test_260910039,footsteps,25
@@ -1910,8 +1910,8 @@ test_260909778,speech,5
 test_260910731,typing,-55
 test_260911708,speech,-55
 test_260910315,alarm,-15
-test_260911030,knock,-80
-test_260909217,knock,20
+test_260911030,knock,20
+test_260909217,typing,20
 test_260909542,running_water,25
 test_260909380,speech,55
 test_260913850,alarm,-55
@@ -1954,7 +1954,7 @@ test_260911273,speech,-45
 test_260912241,running_water,65
 test_260911793,engine,15
 test_260912511,engine,-40
-test_260911116,typing,-30
+test_260911116,engine,-30
 test_260913522,speech,10
 test_260913857,dog_bark,-30
 test_260912673,speech,-55
@@ -1973,10 +1973,10 @@ test_260909081,knock,-5
 test_260912522,typing,0
 test_260909700,speech,-20
 test_260912880,engine,-80
-test_260909332,footsteps,-10
+test_260909332,typing,-10
 test_260913909,speech,-30
 test_260912144,engine,-40
-test_260910963,footsteps,55
+test_260910963,footsteps,40
 test_260909715,knock,80
 test_260909265,typing,-25
 test_260911158,engine,15
@@ -2000,7 +2000,7 @@ test_260913556,knock,20
 test_260909469,knock,-40
 test_260912754,typing,-15
 test_260910131,alarm,80
-test_260911067,speech,-30
+test_260911067,speech,-35
 test_260910208,alarm,-30
 test_260912356,dog_bark,0
 test_260912139,alarm,-40
@@ -2061,7 +2061,7 @@ test_260912409,engine,30
 test_260909917,engine,25
 test_260913427,knock,-40
 test_260910889,engine,-80
-test_260909455,speech,-40
+test_260909455,alarm,-40
 test_260911740,speech,0
 test_260913072,alarm,-20
 test_260910048,running_water,-20
@@ -2095,7 +2095,7 @@ test_260909566,running_water,65
 test_260911651,engine,-20
 test_260909182,knock,-25
 test_260913743,running_water,20
-test_260910738,typing,25
+test_260910738,footsteps,25
 test_260909644,running_water,20
 test_260913725,footsteps,-40
 test_260913757,running_water,-40
@@ -2178,7 +2178,7 @@ test_260911907,engine,-30
 test_260912733,engine,55
 test_260913165,knock,-25
 test_260913514,footsteps,-15
-test_260909065,engine,-45
+test_260909065,running_water,-45
 test_260909430,knock,-5
 test_260912500,footsteps,65
 test_260912872,footsteps,15
@@ -2233,13 +2233,13 @@ test_260909567,engine,55
 test_260913102,knock,-15
 test_260909628,running_water,10
 test_260910220,typing,0
-test_260910642,alarm,-35
+test_260910642,alarm,-40
 test_260911891,engine,-30
 test_260913328,typing,5
 test_260912665,footsteps,-65
 test_260913436,footsteps,25
 test_260912669,footsteps,40
-test_260911905,knock,55
+test_260911905,footsteps,55
 test_260913923,alarm,40
 test_260909594,engine,55
 test_260910067,engine,-20
@@ -2281,7 +2281,7 @@ test_260911556,dog_bark,40
 test_260910128,speech,-20
 test_260910588,running_water,-45
 test_260910679,typing,55
-test_260912609,typing,5
+test_260912609,typing,10
 test_260912650,engine,-25
 test_260913697,typing,40
 test_260912352,running_water,-25
@@ -2354,7 +2354,7 @@ test_260911125,alarm,80
 test_260909486,engine,-20
 test_260913488,speech,45
 test_260912558,alarm,5
-test_260909188,alarm,-40
+test_260909188,engine,-40
 test_260909802,speech,-10
 test_260909415,alarm,0
 test_260909873,dog_bark,-80
@@ -2397,7 +2397,7 @@ test_260912685,speech,40
 test_260910482,alarm,5
 test_260911406,knock,20
 test_260909382,footsteps,20
-test_260909605,engine,-20
+test_260909605,engine,-15
 test_260913264,alarm,-20
 test_260909030,running_water,-65
 test_260913597,footsteps,45
@@ -2443,7 +2443,7 @@ test_260909437,alarm,-55
 test_260909278,knock,-15
 test_260912984,running_water,20
 test_260912216,engine,-20
-test_260913060,speech,-35
+test_260913060,speech,-40
 test_260909057,dog_bark,-5
 test_260912285,footsteps,20
 test_260911420,speech,5
@@ -2501,12 +2501,12 @@ test_260913752,engine,10
 test_260911522,footsteps,-30
 test_260909549,footsteps,30
 test_260910309,running_water,10
-test_260910105,dog_bark,-45
+test_260910105,dog_bark,-40
 test_260911418,engine,-15
 test_260909540,engine,-25
 test_260909499,knock,-15
 test_260909544,engine,20
-test_260909597,alarm,-65
+test_260909597,alarm,-80
 test_260909928,typing,-5
 test_260910632,engine,-55
 test_260909846,dog_bark,-80
@@ -2588,7 +2588,7 @@ test_260910317,engine,55
 test_260912845,engine,20
 test_260911376,footsteps,-45
 test_260909018,footsteps,30
-test_260912958,speech,-40
+test_260912958,engine,-40
 test_260912482,alarm,-25
 test_260913469,dog_bark,45
 test_260912137,running_water,-80
@@ -2622,7 +2622,7 @@ test_260910931,engine,-15
 test_260911471,footsteps,25
 test_260909581,engine,-15
 test_260909561,typing,45
-test_260909935,engine,-20
+test_260909935,footsteps,-20
 test_260911225,footsteps,-55
 test_260913368,engine,-40
 test_260909341,footsteps,25
@@ -2666,7 +2666,7 @@ test_260913789,typing,-20
 test_260909274,speech,-25
 test_260909523,footsteps,20
 test_260913649,typing,15
-test_260910589,typing,15
+test_260910589,engine,15
 test_260910673,alarm,-25
 test_260909110,engine,20
 test_260911867,engine,-30
@@ -2746,7 +2746,7 @@ test_260909848,footsteps,-40
 test_260912202,footsteps,30
 test_260912746,footsteps,25
 test_260913876,knock,65
-test_260911373,alarm,-80
+test_260911373,alarm,-65
 test_260913685,footsteps,-5
 test_260913080,alarm,-25
 test_260909253,engine,55
@@ -2804,7 +2804,7 @@ test_260910344,typing,-15
 test_260912674,running_water,-10
 test_260910841,dog_bark,-35
 test_260909056,footsteps,80
-test_260909746,alarm,-80
+test_260909746,alarm,5
 test_260910496,alarm,15
 test_260910349,typing,55
 test_260911607,alarm,-80
@@ -2827,7 +2827,7 @@ test_260912066,engine,0
 test_260911690,engine,25
 test_260913672,running_water,-80
 test_260912788,knock,-20
-test_260909673,speech,65
+test_260909673,alarm,65
 test_260913149,speech,-65
 test_260911284,engine,45
 test_260909685,alarm,-30
@@ -2879,7 +2879,7 @@ test_260910244,running_water,-5
 test_260909173,dog_bark,-15
 test_260913156,footsteps,-10
 test_260909351,engine,-20
-test_260909344,alarm,-55
+test_260909344,running_water,-55
 test_260909891,alarm,65
 test_260913665,engine,40
 test_260911698,speech,-40
@@ -2945,7 +2945,7 @@ test_260912145,engine,20
 test_260910160,footsteps,35
 test_260909012,typing,20
 test_260910431,running_water,25
-test_260911232,running_water,10
+test_260911232,running_water,5
 test_260912053,typing,-45
 test_260910308,running_water,-25
 test_260910929,footsteps,-55
@@ -2959,7 +2959,7 @@ test_260910306,speech,30
 test_260909895,footsteps,55
 test_260911598,knock,-65
 test_260912748,alarm,-45
-test_260912070,running_water,35
+test_260912070,engine,35
 test_260912831,alarm,40
 test_260909257,speech,-55
 test_260913997,speech,-20
@@ -3013,7 +3013,7 @@ test_260913096,engine,-40
 test_260910484,running_water,-25
 test_260909072,typing,40
 test_260912135,dog_bark,25
-test_260909674,knock,15
+test_260909674,knock,80
 test_260909318,running_water,-20
 test_260909595,typing,-30
 test_260913108,speech,10
@@ -3023,7 +3023,7 @@ test_260912247,knock,25
 test_260913508,knock,-55
 test_260912109,running_water,-10
 test_260912478,running_water,40
-test_260912894,footsteps,45
+test_260912894,footsteps,40
 test_260910278,dog_bark,-30
 test_260913184,engine,20
 test_260912917,typing,-20
@@ -3031,7 +3031,7 @@ test_260913025,knock,20
 test_260909943,typing,-45
 test_260913287,engine,-25
 test_260911090,footsteps,-25
-test_260912000,footsteps,25
+test_260912000,footsteps,20
 test_260909103,speech,-10
 test_260912749,footsteps,10
 test_260909130,alarm,10
@@ -3066,7 +3066,7 @@ test_260910266,dog_bark,40
 test_260912459,speech,35
 test_260913460,knock,15
 test_260912657,footsteps,-25
-test_260911217,dog_bark,-30
+test_260911217,alarm,-30
 test_260909226,engine,20
 test_260909726,typing,30
 test_260910429,knock,-20
@@ -3075,7 +3075,7 @@ test_260911469,engine,-55
 test_260913456,typing,65
 test_260909856,dog_bark,55
 test_260911566,knock,35
-test_260911497,alarm,-80
+test_260911497,engine,-80
 test_260912347,engine,-55
 test_260911557,knock,25
 test_260912377,speech,-25
@@ -3128,7 +3128,7 @@ test_260911666,knock,40
 test_260909055,knock,-25
 test_260913466,knock,-40
 test_260913053,footsteps,25
-test_260910054,knock,-80
+test_260910054,knock,-45
 test_260910775,engine,-45
 test_260912042,alarm,-5
 test_260913489,typing,-40
@@ -3204,7 +3204,7 @@ test_260911036,running_water,25
 test_260909186,knock,20
 test_260910982,engine,-40
 test_260913349,engine,-55
-test_260910550,typing,35
+test_260910550,typing,40
 test_260910597,running_water,-65
 test_260909136,dog_bark,-20
 test_260910678,engine,30
@@ -3248,12 +3248,12 @@ test_260913723,running_water,-15
 test_260913006,engine,-30
 test_260910920,footsteps,-20
 test_260909080,alarm,-65
-test_260910685,dog_bark,20
+test_260910685,dog_bark,15
 test_260910190,alarm,15
 test_260912158,engine,-25
 test_260912272,engine,-25
 test_260913854,alarm,-10
-test_260909517,alarm,65
+test_260909517,alarm,80
 test_260910417,dog_bark,10
 test_260911756,footsteps,-45
 test_260910938,running_water,-40
@@ -3301,11 +3301,11 @@ test_260911370,footsteps,-65
 test_260911804,typing,65
 test_260911535,knock,-55
 test_260912331,running_water,5
-test_260913161,alarm,-80
+test_260913161,alarm,45
 test_260911622,speech,55
 test_260912849,knock,80
 test_260911328,footsteps,5
-test_260910003,alarm,-25
+test_260910003,alarm,-30
 test_260910529,footsteps,55
 test_260910008,footsteps,30
 test_260912942,footsteps,0
@@ -3343,7 +3343,7 @@ test_260913455,footsteps,-55
 test_260909660,engine,-15
 test_260913928,footsteps,-20
 test_260910192,footsteps,-55
-test_260909161,speech,-35
+test_260909161,running_water,-35
 test_260912152,engine,-80
 test_260909193,engine,30
 test_260911456,alarm,20
@@ -3397,7 +3397,7 @@ test_260910250,speech,65
 test_260913581,alarm,-25
 test_260911267,dog_bark,5
 test_260911774,speech,-15
-test_260911091,running_water,-40
+test_260911091,running_water,-45
 test_260913688,footsteps,-30
 test_260913235,alarm,-20
 test_260909010,alarm,-30
@@ -3449,9 +3449,9 @@ test_260909307,knock,80
 test_260911581,engine,-65
 test_260910669,dog_bark,5
 test_260912817,typing,20
-test_260911302,footsteps,0
+test_260911302,footsteps,5
 test_260909480,alarm,65
-test_260911959,knock,-10
+test_260911959,running_water,-10
 test_260909758,knock,40
 test_260911470,alarm,20
 test_260910906,alarm,-55
@@ -3465,7 +3465,7 @@ test_260912543,engine,-10
 test_260912374,engine,-30
 test_260910914,engine,40
 test_260911634,speech,5
-test_260910460,engine,-20
+test_260910460,engine,-25
 test_260911022,engine,35
 test_260910093,alarm,10
 test_260913616,dog_bark,80
@@ -3531,7 +3531,7 @@ test_260913472,footsteps,-5
 test_260913934,alarm,-20
 test_260911339,alarm,40
 test_260913751,knock,55
-test_260912873,alarm,0
+test_260912873,alarm,-5
 test_260913446,footsteps,-10
 test_260913155,alarm,-20
 test_260910702,speech,-40
@@ -3577,7 +3577,7 @@ test_260910596,dog_bark,-40
 test_260912965,engine,20
 test_260911234,knock,65
 test_260912385,dog_bark,25
-test_260913754,typing,-80
+test_260913754,typing,-65
 test_260910487,typing,30
 test_260910739,alarm,30
 test_260912678,typing,25
@@ -3627,7 +3627,7 @@ test_260909367,engine,-20
 test_260912260,knock,80
 test_260913712,engine,-10
 test_260912636,engine,15
-test_260909930,alarm,-55
+test_260909930,alarm,-35
 test_260910972,typing,30
 test_260909809,alarm,-30
 test_260911190,knock,-40
@@ -3649,7 +3649,7 @@ test_260913704,speech,55
 test_260910106,dog_bark,-65
 test_260911927,knock,55
 test_260912470,engine,-20
-test_260913931,knock,-80
+test_260913931,knock,20
 test_260913716,speech,-20
 test_260913079,knock,65
 test_260910950,footsteps,80
@@ -3692,7 +3692,7 @@ test_260909231,typing,-15
 test_260909768,running_water,25
 test_260909570,engine,45
 test_260911457,running_water,65
-test_260910156,footsteps,15
+test_260910156,footsteps,20
 test_260913232,engine,30
 test_260910627,footsteps,40
 test_260910154,knock,25
@@ -3733,7 +3733,7 @@ test_260909179,running_water,80
 test_260909381,engine,20
 test_260910581,footsteps,40
 test_260913745,running_water,30
-test_260909993,alarm,-20
+test_260909993,engine,-20
 test_260913647,footsteps,-45
 test_260910355,speech,-40
 test_260913385,footsteps,0
@@ -3766,7 +3766,7 @@ test_260911193,engine,80
 test_260911075,engine,-20
 test_260910612,typing,35
 test_260913817,dog_bark,-5
-test_260910879,speech,40
+test_260910879,footsteps,40
 test_260913629,knock,15
 test_260911013,footsteps,-40
 test_260913482,running_water,40
@@ -3778,7 +3778,7 @@ test_260912353,running_water,-35
 test_260912928,dog_bark,25
 test_260909454,alarm,-80
 test_260909243,dog_bark,-30
-test_260909710,running_water,-25
+test_260909710,running_water,-30
 test_260910452,dog_bark,20
 test_260912041,alarm,-30
 test_260911915,alarm,-30
@@ -3807,7 +3807,7 @@ test_260913618,footsteps,-25
 test_260909378,running_water,25
 test_260912386,running_water,25
 test_260909640,speech,25
-test_260912916,alarm,-30
+test_260912916,alarm,-65
 test_260912875,knock,25
 test_260911408,typing,-25
 test_260912174,engine,-15
@@ -3942,7 +3942,7 @@ test_260913043,running_water,35
 test_260910514,engine,25
 test_260912715,dog_bark,30
 test_260913318,speech,-65
-test_260909652,engine,40
+test_260909652,engine,35
 test_260910183,alarm,-5
 test_260912604,dog_bark,25
 test_260912379,alarm,-20
@@ -3972,7 +3972,7 @@ test_260910168,running_water,0
 test_260910697,knock,-80
 test_260913082,engine,-5
 test_260909880,alarm,0
-test_260911646,dog_bark,80
+test_260911646,dog_bark,15
 test_260909803,engine,35
 test_260912099,alarm,25
 test_260911789,running_water,-25
@@ -3984,7 +3984,7 @@ test_260911777,engine,80
 test_260910019,running_water,25
 test_260913242,engine,-30
 test_260912801,knock,-55
-test_260912101,knock,-10
+test_260912101,knock,-5
 test_260912172,footsteps,-20
 test_260909142,speech,-80
 test_260912449,knock,35
@@ -4091,7 +4091,7 @@ test_260911112,dog_bark,45
 test_260909397,footsteps,0
 test_260912110,alarm,-40
 test_260911592,running_water,15
-test_260909833,alarm,25
+test_260909833,running_water,25
 test_260909312,engine,-5
 test_260913390,speech,80
 test_260913225,engine,5
@@ -4141,7 +4141,7 @@ test_260909744,running_water,-30
 test_260911780,engine,-30
 test_260909825,speech,25
 test_260910396,footsteps,-30
-test_260910709,knock,-25
+test_260910709,knock,-30
 test_260911729,alarm,-25
 test_260910913,typing,10
 test_260913355,speech,-55
@@ -4204,7 +4204,7 @@ test_260911988,running_water,-10
 test_260911682,running_water,-5
 test_260913721,speech,15
 test_260909696,running_water,-15
-test_260911875,running_water,40
+test_260911875,engine,5
 test_260912514,speech,-25
 test_260910490,running_water,-25
 test_260912922,alarm,30
@@ -4214,7 +4214,7 @@ test_260912937,footsteps,15
 test_260913261,typing,-80
 test_260913709,speech,-10
 test_260909459,typing,-40
-test_260913973,speech,25
+test_260913973,dog_bark,25
 test_260912463,knock,35
 test_260912581,dog_bark,-20
 test_260911631,alarm,-40
@@ -4328,13 +4328,13 @@ test_260912188,footsteps,35
 test_260912570,knock,55
 test_260912957,running_water,-80
 test_260909666,typing,40
-test_260909647,engine,45
+test_260909647,engine,80
 test_260909793,dog_bark,35
 test_260909541,engine,20
 test_260913855,engine,0
 test_260910442,footsteps,0
 test_260911975,typing,45
-test_260910247,alarm,-25
+test_260910247,knock,-25
 test_260912022,knock,-15
 test_260910590,dog_bark,-10
 test_260909801,engine,-45
@@ -4361,7 +4361,7 @@ test_260909493,speech,-10
 test_260913932,knock,-40
 test_260909708,knock,-45
 test_260912246,typing,-10
-test_260909963,footsteps,30
+test_260909963,knock,30
 test_260912010,engine,-15
 test_260912961,running_water,-80
 test_260912891,alarm,-20
@@ -4464,7 +4464,7 @@ test_260909074,engine,-55
 test_260910722,engine,-35
 test_260911785,footsteps,80
 test_260911114,knock,-40
-test_260910727,footsteps,10
+test_260910727,engine,10
 test_260912398,footsteps,25
 test_260912753,alarm,-65
 test_260909484,typing,-15
@@ -4522,7 +4522,7 @@ test_260913015,running_water,55
 test_260913200,engine,-25
 test_260913031,dog_bark,-10
 test_260913103,engine,30
-test_260913718,dog_bark,25
+test_260913718,dog_bark,30
 test_260909988,engine,-20
 test_260909032,engine,45
 test_260909029,alarm,5
@@ -4573,7 +4573,7 @@ test_260909686,dog_bark,-40
 test_260913976,footsteps,5
 test_260911460,footsteps,35
 test_260909878,knock,25
-test_260910523,footsteps,40
+test_260910523,footsteps,35
 test_260913258,speech,40
 test_260911819,typing,-40
 test_260912722,alarm,25
@@ -4584,7 +4584,7 @@ test_260913480,dog_bark,0
 test_260913607,dog_bark,-65
 test_260909088,engine,-45
 test_260911034,engine,30
-test_260909649,engine,65
+test_260909649,knock,65
 test_260913273,running_water,-45
 test_260912048,engine,-35
 test_260912613,typing,-45
@@ -4611,7 +4611,7 @@ test_260910974,engine,10
 test_260910677,alarm,20
 test_260913310,engine,-20
 test_260911461,footsteps,5
-test_260911151,alarm,30
+test_260911151,alarm,0
 test_260911374,engine,-5
 test_260913848,typing,-55
 test_260912946,alarm,55
@@ -4721,7 +4721,7 @@ test_260913004,engine,5
 test_260909112,alarm,-80
 test_260912163,knock,45
 test_260909639,typing,25
-test_260912354,speech,-40
+test_260912354,speech,-45
 test_260913804,speech,-25
 test_260910766,footsteps,45
 test_260913949,running_water,-5
@@ -4869,7 +4869,7 @@ test_260911871,engine,20
 test_260909689,running_water,5
 test_260911343,engine,-65
 test_260913257,footsteps,15
-test_260912221,dog_bark,-15
+test_260912221,speech,-15
 test_260909573,speech,-40
 test_260909659,knock,80
 test_260909747,engine,45
@@ -4914,7 +4914,7 @@ test_260909568,speech,20
 test_260913614,engine,-45
 test_260909678,footsteps,-80
 test_260911625,running_water,-80
-test_260911713,speech,30
+test_260911713,speech,35
 test_260909921,running_water,55
 test_260909241,footsteps,10
 test_260910136,typing,-35
@@ -4936,12 +4936,12 @@ test_260911474,engine,30
 test_260912076,dog_bark,40
 test_260910856,running_water,40
 test_260910664,running_water,30
-test_260912923,footsteps,-40
+test_260912923,footsteps,-45
 test_260912912,footsteps,35
 test_260910631,footsteps,80
 test_260909600,engine,45
 test_260910599,dog_bark,-35
-test_260911602,running_water,80
+test_260911602,engine,80
 test_260910443,dog_bark,5
 test_260911155,footsteps,65
 test_260911451,running_water,5
@@ -4963,7 +4963,7 @@ test_260909322,footsteps,80
 test_260913309,alarm,55
 test_260911419,knock,-15
 test_260911236,running_water,-80
-test_260910805,running_water,55
+test_260910805,running_water,-40
 test_260909987,running_water,-40
 test_260910781,typing,20
 test_260912270,alarm,-80
@@ -4983,7 +4983,7 @@ test_260910116,running_water,-45
 test_260911920,alarm,40
 test_260910895,typing,0
 test_260912180,engine,55
-test_260913636,typing,45
+test_260913636,typing,25
 test_260913728,running_water,45
 test_260910819,engine,-10
 test_260912397,speech,-40

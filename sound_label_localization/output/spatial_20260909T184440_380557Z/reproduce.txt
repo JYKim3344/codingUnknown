@@ -1,7 +1,0 @@
-Notebook: spatial_cnn_train.ipynb
-Data: /home/applemango/workspace/kaggle/sound_label_localization/data
-Smoke: False
-Set the recorded config and run all cells with the recorded package versions.
-Use split.csv to verify train/validation IDs; compare regenerated predictions.
-best.pt contains architecture, labels, feature settings and model weights.
-Bitwise reproducibility across different devices/package versions is not guaranteed.

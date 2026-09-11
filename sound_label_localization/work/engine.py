@@ -14,8 +14,10 @@
                   제출: 9,600개 학습 -> 12,000개 전량 학습
                 모든 비교의 기준선이 된다.
       delta 등  실험 후보의 이름. 아직 채택 전이다.
-      v2        v1 + 좌우반전 증강 + 코사인 스케줄. 좌우반전의 값어치를 재는 실험.
-      v3, v4..  실험에서 노이즈를 넘은 것이 채택되면 승격시킨 이름.
+      v2        v1 + 좌우반전 증강 + 코사인 스케줄. 리더보드 0.67714.
+      v3        v2 + Mirror TTA. 로컬 OOF 0.7483, 리더보드 0.70209.
+      v4        v3 + kaiming 초기화 제거 + 에폭 24 + Soft CE. 로컬 OOF 0.7745.
+      v5, v6..  실험에서 노이즈를 넘은 것이 채택되면 승격시킨 이름.
       gunwoo    팀원(건우) 버전. 우리 실험선과는 별개의 참고용이다.
 
     주의: v1의 로컬 OOF 점수는 v0의 리더보드 0.60937과 직접 비교할 수 없다.
@@ -101,9 +103,11 @@
     - HPSS는 중앙값 필터라 전처리가 무겁다. CPU가 이미 병목이므로 학습이 느려진다.
 """
 
+import copy
 import hashlib
 import math
 import os
+import re
 import random
 import time
 from pathlib import Path
@@ -131,7 +135,7 @@ NOISE_FLOOR = 0.0130          # 같은 구조를 다른 조건으로 돌렸을 �
 # 현재 채택된 버전. 새 실험은 이 점수와 비교한다.
 # 실험이 노이즈를 넘어 채택되면 그 이름을 CONFIGS에 v3, v4... 로 넣고 여기를 바꾼다.
 # 이걸 안 올리면 이미 채택된 개선분까지 더해져 새 실험이 실제보다 좋아 보인다.
-REFERENCE_EXP = "v2"
+REFERENCE_EXP = "v4"
 MMAC_LIMIT = 100.0            # 추론 전체 순전파 합계가 이 값 미만이어야 한다
 
 # 참고용. 로컬 점수와 스케일이 다르므로 직접 비교하지 말 것 (격차 약 0.075).
@@ -165,6 +169,7 @@ BASE = {
     "epochs": 16,
     # --- 추론 ---
     "tta": False,               # Mirror TTA. 켜면 순전파가 2회가 된다
+    "ema": None,                # None이면 끔. 숫자면 가중치 이동평균의 감쇠율(예: 0.999)
 }
 
 DESCRIPTIONS = {"v1": "v0 레시피 그대로 + 5겹 교차검증 평가 + 제출은 12,000개 전량 학습"}
@@ -198,6 +203,29 @@ CONFIGS = {
     "v2": variant("v2", "v1 + 좌우반전 증강 + 코사인 스케줄",
                   lr_swap=True, cosine=True, lr=1.5e-3),
 
+    # v3 = v2 + Mirror TTA. 추론 때 원본과 좌우반전본을 둘 다 넣고 확률을 평균한다.
+    #      순전파가 2회가 되어 연산량이 62.74 MMAC로 늘지만 제한(100) 안쪽이다.
+    #      실측 +0.0185 (v2 대비), 클래스 정확도 77.10% -> 78.43%.
+    "v3": variant("v3", "v2 + Mirror TTA",
+                  lr_swap=True, cosine=True, lr=1.5e-3, tta=True),
+
+    # v4 = v3 + kaiming 초기화 제거 + 에폭 24 + Soft CE.
+    #      세 후보의 조합 8칸을 전부 재서 고른 것이다(2^3 요인 실험).
+    #      v3 대비 +0.0262 (노이즈의 2배), 클래스 정확도 78.43% -> 81.38%.
+    #
+    #      noinit : 마지막 Linear 두 개는 뒤에 BatchNorm이 없어서 std=0.01 초기화가
+    #               그대로 살아 있었다. 학습 첫 스텝에서 몸통으로 가는 기울기가
+    #               기본값보다 9.6배 작아 초반 학습이 늦었다.
+    #      ep24   : 학습을 1.5배 길게. noinit과 겹칠 줄 알았으나 거의 그대로 더해졌다.
+    #               noinit은 초반을, ep24는 끝을 고치는 것으로 본다.
+    #      softce : 각도 손실에서 인접 각도에 부분 점수를 준다.
+    #
+    #      둘씩 넣으면 효과가 거의 그대로 더해지지만, 셋째를 넣을 때는 추가 이득이 작다
+    #      (+0.0007~+0.0017). 이 레시피로는 천장에 가까워졌다는 신호다.
+    "v4": variant("v4", "v3 + kaiming 초기화 제거 + 에폭 24 + Soft CE",
+                  lr_swap=True, cosine=True, lr=1.5e-3, tta=True,
+                  init=None, epochs=24, soft_azimuth=1.2),
+
     # --- 건우 버전이 더한 것들. 하나씩 값어치를 확인한다 ---
     "swap": variant("swap", "좌우반전 증강. 건우 버전의 핵심으로 추정되는 것",
                     lr_swap=True),
@@ -213,6 +241,13 @@ CONFIGS = {
     "ep24": variant("ep24", "에폭 16 -> 24", epochs=24),
     "noinit": variant("noinit", "kaiming 초기화 제거. 건우 버전에는 없는 부분",
                       init=None),
+
+    # --- 공짜 후보 2차 (연산량 0) ---
+    "ema": variant("ema", "가중치 이동평균(EMA)으로 추론. 학습 흔들림을 평균으로 누른다",
+                   ema=0.999),
+    "azw08": variant("azw08", "각도 손실 가중치 1.0 -> 0.8. 병목인 클래스에 더 집중",
+                     azimuth_weight=0.8),
+    "ep32": variant("ep32", "에폭 32. 덜 배운 상태이고 ep24가 이득이었으므로", epochs=32),
 
     # --- 모델 ---
     "freqkeep4": variant("freqkeep4", "pooling에서 주파수 4대역 보존. 연산량 거의 안 듦",
@@ -240,9 +275,17 @@ def resolve_config(name):
     if unknown:
         raise SystemExit(f"모르는 실험 이름: {unknown}\n가능한 값: {list(CONFIGS)}")
 
+    # 첫 조각이 버전(v1, v2, ...)이면 그것을 바탕으로 삼고, 뒤 조각이 그 위를
+    # 덮어쓸 수 있다. 예: v4는 에폭 24인데 "v4+ep32"는 32로 바꾼다는 뜻이다.
+    # 뒤 조각들끼리 같은 항목을 건드리면 여전히 오류를 낸다.
     merged, owner = dict(BASE), {}
     notes = []
-    for part in parts:
+    rest = parts
+    if re.fullmatch(r"v\d+", parts[0]):
+        merged = dict(CONFIGS[parts[0]])
+        notes.append(f"{parts[0]}({DESCRIPTIONS.get(parts[0], '')})")
+        rest = parts[1:]
+    for part in rest:
         config = CONFIGS[part]
         for key in BASE:
             if config[key] == BASE[key]:
@@ -643,6 +686,13 @@ def train_one(tag, seed, config, fit_ds, val_ds, val_truth, epochs, on_epoch):
     best_path = WORK / f"{tag}_best.pt"
 
     model = build_model(config, input_shape_of(config)[0]).to(T.DEVICE)
+    # EMA: 학습 중 가중치의 이동평균을 따로 들고 있다가 평가와 제출에는 그걸 쓴다.
+    # 추론 때 모델은 여전히 하나라 연산량이 늘지 않는다.
+    ema = None
+    if config.get("ema"):
+        ema = copy.deepcopy(model)
+        for parameter in ema.parameters():
+            parameter.requires_grad_(False)
     criterion_class, criterion_azimuth = build_losses(config)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["lr"],
                                   weight_decay=config["weight_decay"])
@@ -653,6 +703,8 @@ def train_one(tag, seed, config, fit_ds, val_ds, val_truth, epochs, on_epoch):
     if state_path.exists():
         state = torch.load(state_path, map_location=T.DEVICE, weights_only=False)
         model.load_state_dict(state["model"])
+        if ema is not None and state.get("ema"):
+            ema.load_state_dict(state["ema"])
         optimizer.load_state_dict(state["optimizer"])
         if scheduler is not None and state.get("scheduler"):
             scheduler.load_state_dict(state["scheduler"])
@@ -695,16 +747,25 @@ def train_one(tag, seed, config, fit_ds, val_ds, val_truth, epochs, on_epoch):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
+            if ema is not None:
+                decay = float(config["ema"])
+                with torch.no_grad():
+                    for p_ema, p_model in zip(ema.parameters(), model.parameters()):
+                        p_ema.mul_(decay).add_(p_model.detach(), alpha=1.0 - decay)
+                    # BatchNorm 통계는 평균내지 않고 그대로 복사한다.
+                    for b_ema, b_model in zip(ema.buffers(), model.buffers()):
+                        b_ema.copy_(b_model)
             loss_sum += float(loss.detach()) * len(features)
             count += len(features)
         if scheduler is not None:
             scheduler.step()
 
+        judged = ema if ema is not None else model   # 평가와 저장에 쓸 모델
         if val_loader is not None:
-            current = score(*val_truth, *predict(model, val_loader, config["tta"]))
+            current = score(*val_truth, *predict(judged, val_loader, config["tta"]))
             if current > best:
                 best = current
-                save_atomic(best_path, model.state_dict())
+                save_atomic(best_path, judged.state_dict())
             log(f"  [{tag}] epoch {epoch:02d}/{epochs}  loss={loss_sum / count:.4f}  "
                 f"joint={current:.4f}  (최고 {best:.4f})")
         else:
@@ -712,6 +773,7 @@ def train_one(tag, seed, config, fit_ds, val_ds, val_truth, epochs, on_epoch):
 
         save_atomic(state_path, {
             "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+            "ema": ema.state_dict() if ema is not None else None,
             "scheduler": scheduler.state_dict() if scheduler else None,
             "epoch": epoch, "best": best,
             "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
@@ -720,11 +782,12 @@ def train_one(tag, seed, config, fit_ds, val_ds, val_truth, epochs, on_epoch):
                     if torch.cuda.is_available() else None}})
         on_epoch(epoch)
 
+    final = ema if ema is not None else model
     if val_loader is not None:
-        model.load_state_dict(torch.load(best_path, map_location=T.DEVICE,
+        final.load_state_dict(torch.load(best_path, map_location=T.DEVICE,
                                          weights_only=True))
     state_path.unlink(missing_ok=True)
-    return model
+    return final
 
 
 # -----------------------------------------------------------------------------
@@ -884,7 +947,8 @@ def run_measure(config, 설명, epochs, single, total, parameters):
     log(f"    {LEADERBOARD}")
 
     row = {"exp": EXP, "설명": 설명, "oof": round(oof, 4),
-           f"{REFERENCE_EXP}대비": None if math.isnan(delta) else round(delta, 4),
+           "기준": REFERENCE_EXP,
+           "기준대비": None if math.isnan(delta) else round(delta, 4),
            "판정": verdict, "클래스정확도": round(100 * class_accuracy, 2),
            "단일MMAC": round(single, 2), "총MMAC": round(total, 2),
            "순전파": 2 if config["tta"] else 1, "에폭": epochs,
@@ -899,8 +963,10 @@ def run_measure(config, 설명, epochs, single, total, parameters):
     else:
         results = pd.DataFrame([row])
         if RESULTS_PATH.exists():
-            results = pd.concat([pd.read_csv(RESULTS_PATH), results],
-                                ignore_index=True)
+            previous = pd.read_csv(RESULTS_PATH)
+            # 같은 실험을 다시 돌리면 예전 행을 지우고 최신 것만 남긴다.
+            previous = previous[previous["exp"] != EXP]
+            results = pd.concat([previous, results], ignore_index=True)
         results.to_csv(RESULTS_PATH, index=False)
         log("")
         log(f"누적 결과 ({RESULTS_PATH}):")

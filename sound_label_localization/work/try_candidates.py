@@ -13,18 +13,18 @@
       이는 노이즈 바닥보다 크다. 그래서 하나씩 재고 넘은 것만 남긴다.
 
     지금까지의 결과 (자세한 것은 out/results.csv 와 ../실험기록.md):
-      v1  12,000개 전량 학습        로컬 0.6825   리더보드 0.64304
-      v2  + 좌우반전 + 코사인        로컬 0.7298   리더보드 0.67714
-      v3  + Mirror TTA             로컬 0.7483   리더보드 미제출
-      탈락: delta(+0.0034) hpss(+0.0083) mel96(+0.0026) — 전부 노이즈 안
+      v1  12,000개 전량 학습          로컬 0.6825   리더보드 0.64304
+      v2  + 좌우반전 + 코사인          로컬 0.7298   리더보드 0.67714
+      v3  + Mirror TTA               로컬 0.7483   리더보드 0.70209
+      v4  + noinit + ep24 + softce   로컬 0.7745   리더보드 0.71301
+      v5  + 모노 시간모듈 모델 앙상블 로컬 0.8154   리더보드 미제출  (cascadeB)
+      v4 위 탈락: azw08, ema, freqkeep4, ep32(+0.0027), 캐스케이드 A안(+0.0047)
 
-    남은 후보는 건우 버전이 바꿨던 것들 중 아직 개별로 안 재본 6개다.
-    전부 **연산량을 추가로 쓰지 않는다.** 예산(순전파 3회)이 빠듯한 상황에서
-    공짜로 점수를 올릴 수 있는 유일하게 남은 영역이다.
-
-    승격하는 법:
-      engine.py의 CONFIGS에 v4를 추가하고 REFERENCE_EXP를 "v4"로 바꾼다.
-      이걸 안 하면 이미 채택된 개선분까지 더해져 새 실험이 실제보다 좋아 보인다.
+    실험은 두 종류다. 둘 다 EXPERIMENTS 목록에 이름만 적으면 된다.
+      설정 실험   "v4+ep32" 처럼 engine.py의 설정을 바꿔 v4를 다시 학습한다.
+      구조 실험   "cascadeA", "cascadeB" 처럼 모델을 하나 더 붙이는 실험.
+                  engine.py가 못 하는 일이라 파일이 따로 있다(try_cascade*.py).
+                  여기서 이름만 적으면 그 파일을 대신 실행해 준다.
 
 [주요 함수/로직]
     preview   : 돌리기 전에 연산량과 캐시 상태를 보여준다.
@@ -46,21 +46,21 @@
 # 여기만 바꾸면 됩니다 — 한 번에 하나씩
 # =============================================================================
 EXPERIMENTS = [            # 적어둔 순서대로 하나씩 돌린다. 각각 v4와 따로 비교된다.
-    "v4+azw08",            # 각도 손실 가중치 1.0 -> 0.8          (약 12분)
-                           #   azw12(각도를 더 혼냄)가 손해였으니 반대로 가본다
-    "v4+ema",              # 가중치 이동평균으로 추론               (약 12분)
-                           #   v4에서 폴드 편차가 0.0097 -> 0.0254로 커졌다
-    "v4+freqkeep4",        # 마지막에 주파수 4대역 보존 (+0.03 MMAC) (약 12분)
-                           #   좋은 레시피 위에서는 한 번도 안 재봤다
-    "v4+ep32",             # 에폭 24 -> 32                         (약 16분)
-                           #   덜 배운 상태이고 ep24가 이득이었다
+    "noise_v4",            # v5의 v4 쪽에도 잡음 증강 (약 25분, 처음엔 복사본 만들기 +5분)
+                           #   B는 이미 잡음 증강 완료(v5_noise). 이번엔 v4를 다시 학습해
+                           #   조용한 검증 + 가짜 테스트에서 v5_noise와 비교한다.
+                           #   방향 판단은 v4 혼자 하므로 방향 점수(±10°)도 같이 본다.
 ]
-                           # 전부 연산량이 (거의) 늘지 않는다. 합계 약 52분.
+                           #   "noise" (B 잡음 증강: 조용 +0.0041, 시끄러움 +0.0219) 끝남
+                           #   "cascadeB_nohand" (0.8122, 손 특징 없이도 같은 점수) 끝남
+                           # 이미 끝난 것 (다시 적으면 저장된 결과를 읽어 표만 다시 찍는다):
+                           #   "v4+azw08", "v4+ema", "v4+freqkeep4", "v4+ep32"  설정 실험
+                           #   "cascadeA"(탈락), "cascadeB"(채택 -> v5_ensemble.py)  구조 실험
                            #
                            # 지금까지 확인된 것:
-                           #   모델은 "덜 배운" 상태다. 억누르는 것(wd, smooth)은 손해,
-                           #   더 배우게 하는 것(noinit, ep24)은 이득이었다.
+                           #   설정만 바꾸는 후보는 v4에서 천장이다(전부 노이즈 안).
                            #   병목은 소리 종류 분류다(클래스 81.38%).
+                           #   v4 몸통을 빌려 쓰는 판정기(A안)는 v4 오답의 78%를 똑같이 틀렸다.
 
 MODE = "measure"           # "measure" = 점수 재기
                            # "submit"  = 제출본 만들기 (판정이 "개선"일 때만)
@@ -75,12 +75,21 @@ os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 os.environ["NOTEBOOK_NUM_WORKERS"] = str(WORKERS)
 
+import importlib  # noqa: E402
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import engine  # noqa: E402
+
+# 구조 실험 이름 -> 그 실험이 들어 있는 파일(모듈). 파일마다 main()이 있다.
+STRUCTURE_EXPERIMENTS = {"cascadeA": ("try_cascade", {}),
+                         "cascadeB": ("try_cascade_b", {}),
+                         "cascadeB_nohand": ("try_cascade_b", {"use_hand": False}),
+                         "noise": ("try_noise", {}),
+                         "noise_v4": ("try_noise", {"target": "v4"})}
+
 
 def preview():
     """돌리기 전에 연산량과 캐시 상태를 보여준다. 캐시가 없으면 느리다."""
@@ -91,6 +100,9 @@ def preview():
     print("=" * 66)
     print(f"  {'실험':<14}{'입력':<16}{'MMAC':>8}{'캐시':>7}   예상")
     for name in EXPERIMENTS:
+        if name in STRUCTURE_EXPERIMENTS:
+            print(f"  {name:<14}(구조 실험 — {STRUCTURE_EXPERIMENTS[name][0]}.py 가 연산량을 직접 잰다)")
+            continue
         config, _ = engine.resolve_config(name)
         shape = engine.input_shape_of(config)
         passes = 2 if config["tta"] else 1
@@ -110,7 +122,7 @@ def summary():
     if not engine.RESULTS_PATH.exists():
         return
     rows = pd.read_csv(engine.RESULTS_PATH)
-    columns = [c for c in ("exp", "oof", f"{engine.REFERENCE_EXP}대비", "판정",
+    columns = [c for c in ("exp", "oof", "기준대비", "판정",
                            "클래스정확도", "총MMAC", "폴드편차") if c in rows.columns]
     print()
     print("=" * 66)
@@ -118,8 +130,9 @@ def summary():
     print("=" * 66)
     print(rows[columns].to_string(index=False))
     print()
-    print("  판정이 '개선'인 것 중 제일 좋은 것을 v3로 승격한다.")
-    print("  승격하려면 engine.py의 CONFIGS에 v3를 넣고 REFERENCE_EXP를 바꿔야 한다.")
+    print(f"  판정이 '개선'인 것 중 제일 좋은 것을 다음 버전으로 승격한다 "
+          f"(현재 기준 {engine.REFERENCE_EXP}).")
+    print("  승격하려면 engine.py의 CONFIGS에 새 버전을 넣고 REFERENCE_EXP를 바꿔야 한다.")
 
 
 def factorial():
@@ -205,5 +218,10 @@ if __name__ == "__main__":
     for index, name in enumerate(EXPERIMENTS, 1):
         print()
         print(f"########## {index}/{len(EXPERIMENTS)} : {name} ##########")
-        engine.run(name, mode=MODE)
+        if name in STRUCTURE_EXPERIMENTS:
+            # 구조 실험은 점수 재기(measure)만 있다. 제출은 v5로 승격할 때 만든다.
+            module, options = STRUCTURE_EXPERIMENTS[name]
+            importlib.import_module(module).main(**options)
+        else:
+            engine.run(name, mode=MODE)
     summary()

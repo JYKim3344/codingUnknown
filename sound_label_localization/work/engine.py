@@ -62,7 +62,8 @@
     count_mmac     : 주최측 계산법과 동일. Conv2d와 Linear만 세고 batch 1 기준.
                      TTA를 켜면 순전파가 2회이므로 총량이 2배가 된다.
     AudioDataset   : 베이스라인의 증강(랜덤크롭 + 시간/주파수 마스킹)을 기본으로 하고,
-                     좌우반전 증강만 설정으로 켠다.
+                     좌우반전 증강만 설정으로 켠다. "noise" 설정이 켜지면 학습 샘플의 일부를
+                     잡음 복사본(noise_cache_files, try_noise.py가 만듦)에서 읽는다.
     ExtraChannelDataset : delta(시간 변화량), hpss(지속음/타격음)를 각 2채널씩 덧붙인다.
                      여러 개를 쌓을 수 있다. 모두 원본 5채널에서만 계산한다.
     SpatialCNN     : 베이스라인과 동일하되 pooling의 주파수 보존 칸수와 가중치
@@ -158,6 +159,7 @@ BASE = {
     "init": "kaiming",          # 베이스라인에는 있고 건우 버전에는 없다
     # --- 증강 ---
     "lr_swap": False,           # 좌우반전 증강 (건우 버전이 추가한 것)
+    "noise": 0.0,               # 잡음 복사본으로 학습할 확률. 0이면 끔 (try_noise.py가 복사본을 만든다)
     # --- 손실 ---
     "soft_azimuth": None,       # None = 일반 CE, 숫자면 Soft CE의 sigma
     "label_smoothing": 0.0,
@@ -248,6 +250,13 @@ CONFIGS = {
     "azw08": variant("azw08", "각도 손실 가중치 1.0 -> 0.8. 병목인 클래스에 더 집중",
                      azimuth_weight=0.8),
     "ep32": variant("ep32", "에폭 32. 덜 배운 상태이고 ep24가 이득이었으므로", epochs=32),
+
+    # --- 잡음 증강 (공지: "배경음과 실내 잔향이 포함될 수 있다") ---
+    # 원본 파형에 색 잡음을 섞고 5채널 특징을 다시 뽑은 복사본을 미리 만들어 두고,
+    # 학습 샘플의 절반은 그 복사본에서 읽는다. 좌우 차이 채널(방향)까지 잡음을 반영하려면
+    # 파형 단계에서 섞어야 해서 이렇게 한다. 복사본은 try_noise.py가 만든다.
+    "noise": variant("noise", "잡음 섞은 복사본으로 학습 (샘플의 50%, SNR 5~25dB)",
+                     noise=0.5),
 
     # --- 모델 ---
     "freqkeep4": variant("freqkeep4", "pooling에서 주파수 4대역 보존. 연산량 거의 안 듦",
@@ -373,6 +382,14 @@ def load_cache(config, split):
     return {"path": str(array_path), "row_of": {str(v): i for i, v in enumerate(ids)}}
 
 
+def noise_cache_files(config):
+    """학습용 잡음 복사본 (N, 복사본 수, 5, 64, 201) float16 과 그 id 목록."""
+    prefix = "smoke_" if T.FAST_DEV_RUN else ""
+    key = cache_key(config)
+    return (CACHE_DIR / f"{prefix}{key}_train_noise.npy",
+            CACHE_DIR / f"{prefix}{key}_train_noise_ids.npy")
+
+
 def mirror_one(features):
     """좌우 반전을 표본 하나(채널, 주파수, 시간)에 적용한다.
 
@@ -395,13 +412,16 @@ class AudioDataset(Dataset):
                       방위각 격자가 0도 대칭이라 성립한다.
     """
 
-    def __init__(self, manifest, audio_dir, augment, config, cache=None):
+    def __init__(self, manifest, audio_dir, augment, config, cache=None, noise=None):
         self.manifest = manifest.reset_index(drop=True).copy()
         self.audio_dir = Path(audio_dir)
         self.augment = bool(augment)
         self.lr_swap = bool(config["lr_swap"])
         self.cache = cache
         self._array = None      # memmap 손잡이. 워커마다 따로 연다
+        self.noise = noise      # {"path", "ids_path", "prob"} 또는 None (학습 때만)
+        self._noise_array = None
+        self._noise_row = None
         self.feature_config = dict(T.DEFAULT_FEATURE_CONFIG)
         self.feature_config.update(config["feature"])
         self.class_to_index = {name: i for i, name in enumerate(T.SOUND_CLASSES)}
@@ -415,7 +435,18 @@ class AudioDataset(Dataset):
         """워커로 넘길 때 memmap 손잡이는 빼고 보낸다. 3GB를 직렬화하면 터진다."""
         state = self.__dict__.copy()
         state["_array"] = None
+        state["_noise_array"] = None
         return state
+
+    def _noisy_features(self, clip_id):
+        """잡음 복사본 중 하나를 무작위로 읽는다."""
+        if getattr(self, "_noise_array", None) is None:
+            self._noise_array = np.load(self.noise["path"], mmap_mode="r")
+            ids = np.load(self.noise["ids_path"], allow_pickle=False)
+            self._noise_row = {str(v): i for i, v in enumerate(ids)}
+        copy = random.randrange(self._noise_array.shape[1])
+        return torch.from_numpy(np.asarray(
+            self._noise_array[self._noise_row[clip_id], copy], dtype=np.float32))
 
     def _cached_array(self):
         if self._array is None:
@@ -431,8 +462,14 @@ class AudioDataset(Dataset):
         if cache is not None:
             # 미리 계산해 둔 특징을 읽는다. 좌우반전은 특징 단계에서 적용한다
             # (파형에서 뒤집는 것과 결과가 같음을 build_cache.py가 검증한다).
-            features = torch.from_numpy(
-                np.array(self._cached_array()[cache["row_of"][str(row["id"])]]))
+            noise = getattr(self, "noise", None)
+            if noise is not None and random.random() < noise["prob"]:
+                # 좌우 마이크에 서로 다른 잡음이 들어간 복사본. 좌우반전을 해도
+                # 잡음이 좌우로 바뀔 뿐 여전히 올바른 잡음 섞인 소리다.
+                features = self._noisy_features(str(row["id"]))
+            else:
+                features = torch.from_numpy(
+                    np.array(self._cached_array()[cache["row_of"][str(row["id"])]]))
             if swap:
                 features = mirror_one(features)
         else:
@@ -514,7 +551,15 @@ class ExtraChannelDataset(Dataset):
 def make_dataset(frame, audio_dir, augment, config, split=None):
     """split이 주어지고 캐시가 있으면 미리 계산해 둔 특징을 쓴다."""
     cache = load_cache(config, split) if split else None
-    inner = AudioDataset(frame, audio_dir, augment, config, cache=cache)
+    noise = None
+    if augment and config.get("noise", 0) > 0:
+        noise_path, noise_ids = noise_cache_files(config)
+        if cache is None or not (noise_path.exists() and noise_ids.exists()):
+            raise SystemExit("잡음 복사본이 없다. try_candidates.py 목록에 'noise_v4'를 적어 돌리면 "
+                             "복사본부터 만든다 (try_noise.build_train_noise_copies).")
+        noise = {"path": str(noise_path), "ids_path": str(noise_ids),
+                 "prob": float(config["noise"])}
+    inner = AudioDataset(frame, audio_dir, augment, config, cache=cache, noise=noise)
     return ExtraChannelDataset(inner, config["extra"]) if config["extra"] else inner
 
 

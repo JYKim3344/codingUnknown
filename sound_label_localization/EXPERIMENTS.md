@@ -22,6 +22,20 @@
 - 연산량 절감을 위해 label 모델에 적용했으나 Macro-F1은 최고 0.784306으로 기존 CNN 0.813170보다 낮았다.
 - 채널 확장도 0.768093으로 개선되지 않아 실험 notebook과 예측 파일을 폐기했다.
 
+### Micro-ACLNet Label
+
+-가닥 안나옴 0.6정도
+
+### SALSA-Lite + SELDNet + ACCDOA
+
+- 284,588 parameters, 91.118108 MMAC의 joint label·azimuth 모델을 학습했다.
+- 손실을 방향·활성·비활성으로 분리해도 azimuth가 0° 고정 기준(±5° 0.12, ±10° 0.20, ±20° 0.36, MAE 34°)에서 벗어나지 못했다.
+- 현재 데이터의 제한 방위각과 맞지 않아 폐기했다.
+
+### ADOAN-FC Azimuth
+
+- 답없음 걍 베이스라인 모델로도 azimuth 종결임
+
 ## 모델 설명
 
 ### Micro CNN-PSK label

@@ -11,7 +11,6 @@
 | v03_mirror | 0.722536 | - | - | - |
 | v04_stats | 0.738410 | - | - | - |
 | independent_v01 | **0.762875** | **0.812500** | 0.934861 | 0.67009 |
-| independent_v02_rebalance | 미기록 | 0.808333 | **0.940139** | - |
 
 * Azimuth 정확도는 ±5°·±10°·±20° 적중률의 평균이다. 독립 모델만 label·azimuth를 별도로 선택·평가했다.
 
@@ -41,12 +40,6 @@
 ### independent_v01
 
 - Label과 azimuth를 각각 독립 backbone으로 학습했다.
-- Label은 Macro-F1, azimuth는 세 허용오차 적중률 평균으로 checkpoint를 선택했다.
-- 합산 연산량은 90.890848 MMAC이며 100 MMAC 미만이다.
-- Local Joint는 최고였지만 제출 Public 점수는 0.67009였다.
-
-### independent_v02_rebalance
-
-- Label 모델을 축소하고 azimuth 모델을 확장한 재배분 실험이다.
-- 합산 연산량은 93.172064 MMAC이다.
-- 최종 결합 Local Joint와 Leaderboard 점수는 기록하지 않았다.
+- Label 정확도는 0.812500, azimuth 적중률은 ±5°/±10°/±20°에서 0.886667/0.945833/0.972083이다.
+- 합산 연산량은 90.890848 MMAC이며, 실행 결과 5,000행 `submission.csv`를 생성했다.
+- Local Joint는 0.762875, 제출 Public 점수는 0.67009였다.

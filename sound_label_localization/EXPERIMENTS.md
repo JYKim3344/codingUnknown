@@ -71,3 +71,42 @@
 - Label 정확도는 0.812500, azimuth 적중률은 ±5°/±10°/±20°에서 0.886667/0.945833/0.972083이다.
 - 합산 연산량은 90.890848 MMAC이며, 실행 결과 5,000행 `submission.csv`를 생성했다.
 - Local Joint는 0.762875, 제출 Public 점수는 0.67009였다.
+
+
+- lr=0.001 : joint	0.780376 class_macro_f1	0.820355 class_acc	0.820833 angle_mae	3.495833 joint_5	0.749494 angle_acc_5	0.911250 joint_10	0.787929 angle_acc_10	0.957083 joint_20	0.803706 angle_acc_20	0.976250
+
+- weight decay 0.00001:
+joint	0.780453
+class_macro_f1	0.820457
+class_acc	0.820833
+angle_mae	3.491667
+joint_5	0.749564
+angle_acc_5	0.911667
+joint_10	0.788005
+angle_acc_10	0.957500
+joint_20	0.803791
+angle_acc_20	0.976250
+
+-weight decay 0.0001:
+joint	0.780376
+class_macro_f1	0.820355
+class_acc	0.820833
+angle_mae	3.495833
+joint_5	0.749494
+angle_acc_5	0.911250
+joint_10	0.787929
+angle_acc_10	0.957083
+joint_20	0.803706
+angle_acc_20	0.976250
+
+-weight decay 0.001:    ****best***
+joint	0.780676
+class_macro_f1	0.819628
+class_acc	0.820000
+angle_mae	3.489583
+joint_5	0.747468
+angle_acc_5	0.907083
+joint_10	0.790366
+angle_acc_10	0.960000
+joint_20	0.804195
+angle_acc_20	0.977500

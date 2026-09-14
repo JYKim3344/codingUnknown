@@ -421,14 +421,20 @@ SUBMIT_THRESHOLD = 1.01
 SUBMIT_MODE = "평균"
 
 
-def run_submit(name="v5", use_hand=True, augment=None):
-    """v4 전량 모델(저장본) + B 전량 학습 -> 테스트 5,000개 제출본.
+def run_submit(name="v5", use_hand=True, augment=None, stage1=STAGE1, reuse_b=None):
+    """1단계 전량 모델(저장본) + B 전량 학습 -> 테스트 5,000개 제출본.
 
-    augment가 있으면 B 학습 때 적용한다(try_noise.FeatureNoise = 잡음 증강).
+    augment : B 학습 때 적용할 증강 (try_noise.FeatureNoise = 잡음 증강).
+    stage1  : 1단계 모델의 실험 이름. "v4" 또는 "v4+noise"(잡음 증강 v4).
+              out/{이름}_full_model.pt 를 읽는다 (engine의 submit 모드가 만든 것).
+    reuse_b : B 가중치 파일 경로. 있으면 B를 새로 학습하지 않고 그대로 쓴다.
+              두 제출본이 1단계만 다르게 하려고 쓴다.
     """
     configure(use_hand)
     started = time.time()
-    config, _ = engine.resolve_config(STAGE1)
+    config, _ = engine.resolve_config(stage1)       # 1단계 모델용
+    b_config, _ = engine.resolve_config(STAGE1)     # B 학습 데이터용 (v4 설정. 잡음 복사본 안 씀)
+    stage1_tag = stage1.replace("+", "_")
     prefix = ("smoke_" if T.FAST_DEV_RUN else "") + name
     train = T.train.reset_index(drop=True)
     if T.FAST_DEV_RUN:
@@ -439,28 +445,34 @@ def run_submit(name="v5", use_hand=True, augment=None):
     log("")
     log("=" * 86)
     log(f"{name} 제출본 만들기   {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    log(f"  방향       : v4 전량 모델 (Mirror TTA)")
+    log(f"  방향       : {stage1} 전량 모델 (Mirror TTA)")
     log(f"  소리 종류  : v4 확률과 B 확률의 평균 (모든 샘플)")
-    log(f"  B 학습     : {len(train)}개 전량, {epochs}에폭, 마지막 가중치, "
-        f"손 특징 {'사용' if USE_HAND else '안 씀'}, "
-        f"잡음 증강 {'사용' if augment is not None else '안 씀'}")
+    if reuse_b is not None and Path(reuse_b).exists():
+        log(f"  B          : 저장된 {Path(reuse_b).name} 재사용 (새로 학습 안 함)")
+    else:
+        log(f"  B 학습     : {len(train)}개 전량, {epochs}에폭, 마지막 가중치, "
+            f"손 특징 {'사용' if USE_HAND else '안 씀'}, "
+            f"잡음 증강 {'사용' if augment is not None else '안 씀'}")
     log("=" * 86)
 
     # 1) 1단계: 이미 학습된 v4 전량 모델로 테스트 확률을 낸다.
-    v4_path = engine.WORK / f"{STAGE1}_full_model.pt"
+    v4_path = engine.WORK / f"{stage1_tag}_full_model.pt"
+    smoke_path = engine.WORK / f"smoke_{stage1_tag}_full_model.pt"
+    if T.FAST_DEV_RUN and smoke_path.exists():       # 동작 확인용으로 만든 모델
+        v4_path = smoke_path
     if not v4_path.exists():
-        raise SystemExit(f"{v4_path.name}이 없다. v4_tuned.py를 submit 모드로 먼저 돌려라.")
+        raise SystemExit(f"{v4_path.name}이 없다. engine.run('{stage1}', mode='submit')을 먼저 돌려라.")
     stage1 = engine.build_model(config, engine.input_shape_of(config)[0]).to(T.DEVICE)
     stage1.load_state_dict(torch.load(v4_path, map_location=T.DEVICE, weights_only=True))
     test_loader = DataLoader(engine.make_dataset(test, T.test_audio, False, config, "test"),
                              shuffle=False, **engine.LOADER_OPTS)
     s1c, s1a = engine.predict(stage1, test_loader, True)
-    old = engine.WORK / f"{STAGE1}_submission.csv"
-    if old.exists() and not T.FAST_DEV_RUN:
-        # 모델을 제대로 불러왔는지 확인: 예전 v4 제출본과 답이 같아야 한다.
+    old = engine.WORK / f"{('smoke_' if T.FAST_DEV_RUN else '')}{stage1_tag}_submission.csv"
+    if old.exists():
+        # 모델을 제대로 불러왔는지 확인: 같은 모델로 만든 1단계 제출본과 답이 같아야 한다.
         previous = pd.read_csv(old)
         same = (previous["sound_class"].to_numpy() == engine.CLASS_NAMES[s1c.argmax(1)]).mean()
-        log(f"  v4 대조: 예전 v4 제출본과 소리 종류 일치율 {same * 100:.2f}%"
+        log(f"  1단계 대조: {old.name}과 소리 종류 일치율 {same * 100:.2f}%"
             + ("" if same > 0.999 else "   [경고] v4 모델을 잘못 불러왔을 수 있다"))
 
     # 2) 손 특징: 기준(평균/표준편차)은 학습 데이터로만 잡는다.
@@ -472,9 +484,14 @@ def run_submit(name="v5", use_hand=True, augment=None):
     train_rows = {str(i): n for n, i in enumerate(train["id"])}
     test_rows = {str(i): n for n, i in enumerate(test["id"])}
 
-    # 3) 2단계: B를 전량으로 학습하고 테스트 확률을 낸다.
-    model, _ = train_fold("전량", engine.SEED, config, train, None, hand_train, train_rows,
-                          epochs, augment=augment)
+    # 3) 2단계: B를 전량으로 학습하고 테스트 확률을 낸다 (저장된 B가 있으면 재사용).
+    if reuse_b is not None and Path(reuse_b).exists():
+        model = MonoTCN(HAND_DIM).to(T.DEVICE)
+        model.load_state_dict(torch.load(reuse_b, map_location=T.DEVICE, weights_only=True))
+        log(f"  B          : 저장된 {Path(reuse_b).name} 재사용 (새로 학습 안 함)")
+    else:
+        model, _ = train_fold("전량", engine.SEED, b_config, train, None, hand_train,
+                              train_rows, epochs, augment=augment)
     torch.save(model.state_dict(), engine.WORK / f"{prefix}_B_full_model.pt")
     s2c = predict(model, test_loader, hand_test, test_rows)
 

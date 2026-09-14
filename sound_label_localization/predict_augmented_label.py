@@ -46,9 +46,10 @@ def main() -> None:
     args = parser.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     saved = checkpoint["config"]
-    model = LabelCNN(saved.get("head", "global"), saved.get("dropout", 0.1)).cuda().eval()
+    feature_mode = saved.get("feature_mode", "none")
+    model = LabelCNN(saved.get("head", "global"), saved.get("dropout", 0.1), feature_mode).cuda().eval()
     model.load_state_dict(checkpoint["state_dict"])
-    extractor = FeatureExtractor().cuda().eval()
+    extractor = FeatureExtractor(feature_mode == "temporal_maps").cuda().eval()
     test = pd.read_csv(DATA / "test.csv", dtype={"id": str})
     sample = pd.read_csv(DATA / "sample_submission.csv", dtype={"id": str})
     base = pd.read_csv(args.base_submission, dtype={"id": str})

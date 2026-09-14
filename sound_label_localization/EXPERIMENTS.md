@@ -111,9 +111,47 @@
 - Seed 17/29의 validation 최고 epoch 48/41을 근거로 epoch 45를 사전에 고정하고 전체 train 12,000개를 `noise_mask_full_s17`로 재학습했다.
 - 최종 train 증강 조건은 좌우 반전 p=0.5, colored noise p=0.5·SNR 10~30 dB, 동일 채널 time/frequency mask p=0.25다.
 - 모델은 127,718 parameters, label 60.455520 MMAC이며 기존 azimuth와 합산하면 90.890848 MMAC로 구조·추론 비용이 바뀌지 않는다.
-- `submission_label_aug_full.csv`는 기존 `submission.csv`의 azimuth를 그대로 유지하고 전체 train label 모델의 예측만 적용했다. 5,000행 형식 검사를 통과했고 기존 label 중 1,153개가 변경됐다.
+- 최종 파일 `submission_final.csv`는 기존 `submission.csv`의 azimuth를 그대로 유지하고 전체 train label 모델의 예측만 적용했다. 5,000행 형식 검사를 통과했고 기존 label 중 1,153개가 변경됐다. 이전 후보 `submission_label_aug_full.csv`와 내용 및 SHA-256이 같다.
 - Kaggle에는 업로드하지 않았다. 모델: `output/label_experiments/noise_mask_full_s17/final_model.pt`.
 - SHA-256: 모델 `4599bbc280954e20b94d64dcfdb35c378c25baa37750542c0a115c09350eb4ff`, CSV `e21734bee1cd5bf54482bf48f1f7b0b1608fc8ebfeeca48f222c85ab1a336ebb`.
+
+## 혼동 특징 개선 — 2026-09-14
+
+혼동 요소의 사전 비교는 `LABEL_CONFUSION_FEATURE_ANALYSIS.md`에 기록했다. 모든 실험은 `noise_mask_s17`의 증강·split·seed를 유지하고 특징만 변경한다.
+
+| 실험 | 추가 특징 | 최고 epoch | Label Macro-F1 | 정확도 | Label MMAC | 기준 대비 | 상태 |
+|---|---|---:|---:|---:|---:|---:|---|
+| noise_mask_s17 | 없음 | 48 | **0.844693** | **0.845417** | 60.455520 | - | 기준 |
+| feature_temporal_maps_s17 | Signed delta + positive flux map | 50 | 0.838968 | 0.838750 | 62.200800 | -0.005724 | 폐기 |
+| feature_temporal_desc_s17 | 반복성·순간성 11개 descriptor | 32 | 0.831174 | 0.830833 | 60.456128 | -0.013519 | 폐기 |
+| feature_spectral_desc_s17 | 대역 비율·centroid·flatness·entropy 8개 descriptor | 31 | 0.844686 | 0.844583 | 60.456032 | -0.000007 | 폐기 |
+
+### feature_temporal_maps_s17
+
+- Stereo 평균 log-mel의 signed delta와 positive flux를 2개 입력 채널로 추가했다.
+- 분석에서 flux는 speech↔footsteps 등에 분리력이 있었지만 footsteps↔knock에는 약했다. 전체 CNN 입력으로 추가했을 때 기준보다 하락해 중복 정보 또는 불필요한 용량 증가로 판단하고 폐기한다.
+- 실행 산출물: `output/label_experiments/feature_temporal_maps_s17/`.
+
+### feature_temporal_desc_s17
+
+- 50/100/200/400 ms autocorrelation, temporal crest/CV, delta·positive flux 통계, onset rate를 32차원 projection으로 기존 pooled feature에 결합했다.
+- 개별 descriptor의 클래스 쌍 AUC와 달리 8-class CNN 결합에서는 성능이 하락했다. 작은 오답 집단에 대한 과적합 또는 backbone 표현과의 중복 가능성이 있어 폐기한다.
+- 실행 산출물: `output/label_experiments/feature_temporal_desc_s17/`.
+
+### feature_spectral_desc_s17
+
+- 저·중·고역 에너지 비율, spectral centroid의 평균·표준편차, flatness, entropy를 32차원 projection으로 결합했다.
+- Macro-F1은 0.844686으로 기준보다 0.000007 낮아 사실상 동률이지만, 개선으로 볼 근거는 없다.
+- `engine→running_water`는 16→6, `footsteps→alarm`은 14→2로 감소했다. 반면 `running_water→engine`은 11→15, `footsteps→knock`은 17→23, `alarm→speech`는 15→23으로 증가했다. 특정 방향의 개선이 반대 방향 또는 다른 쌍의 악화로 상쇄됐다.
+- 클래스 F1은 alarm 0.813559→0.831261, running_water 0.867430→0.882453으로 상승했으나 footsteps 0.768456→0.750842, knock 0.872131→0.855769 등은 하락했다.
+- 실행 산출물: `output/label_experiments/feature_spectral_desc_s17/`.
+
+### Pair specialist 검토
+
+- 22개 descriptor를 표준화한 이진 logistic regression을 train split의 각 클래스 쌍 데이터로만 학습했다. 기준 CNN의 1순위 예측이 해당 두 클래스 중 하나일 때만 specialist 결과로 교체했다.
+- 판정 threshold는 0.5로 고정했고 validation에 맞춘 threshold 탐색은 하지 않았다.
+- 28개 모든 클래스 쌍이 기준 Macro-F1 0.844693보다 낮았다. 가장 작은 하락은 dog_bark↔typing의 -0.004503이었고, 주요 혼동인 engine↔running_water는 -0.012069, footsteps↔knock은 -0.028829였다.
+- 전체 클래스 중앙값을 가르는 descriptor가 CNN의 어려운 경계 사례까지 가르지는 못했다. 따라서 별도 후처리는 적용하지 않는다.
 
 ## 폐기 실험
 

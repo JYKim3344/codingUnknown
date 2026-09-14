@@ -65,6 +65,7 @@ class Config:
     dropout: float = 0.1
     mirror_prob: float = 0.5
     head: str = "global"
+    feature_mode: str = "none"
     noise_prob: float = 0.0
     snr_min: float = 10.0
     snr_max: float = 30.0
@@ -90,6 +91,11 @@ def parse_args() -> Config:
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--mirror-prob", type=float, default=0.5)
     parser.add_argument("--head", choices=["global", "tpp", "attention"], default="global")
+    parser.add_argument(
+        "--feature-mode",
+        choices=["none", "temporal_maps", "temporal_desc", "spectral_desc", "combined_desc"],
+        default="none",
+    )
     parser.add_argument("--noise-prob", type=float, default=0.0)
     parser.add_argument("--snr-min", type=float, default=10.0)
     parser.add_argument("--snr-max", type=float, default=30.0)
@@ -190,8 +196,9 @@ class WaveDataset(Dataset):
 
 
 class FeatureExtractor(nn.Module):
-    def __init__(self):
+    def __init__(self, temporal_maps: bool = False):
         super().__init__()
+        self.temporal_maps = temporal_maps
         freq = torch.linspace(0, FEATURE["sample_rate"] / 2, FEATURE["n_fft"] // 2 + 1)
         lo = 2595 * math.log10(1 + FEATURE["f_min"] / 700)
         hi = 2595 * math.log10(1 + FEATURE["f_max"] / 700)
@@ -225,7 +232,12 @@ class FeatureExtractor(nn.Module):
         real = torch.einsum("mf,bft->bmt", self.mel, cross.real)
         imag = torch.einsum("mf,bft->bmt", self.mel, cross.imag)
         norm = (real.square() + imag.square()).sqrt().clamp_min(FEATURE["eps"])
-        return torch.stack([logmel[:, 0], logmel[:, 1], ild, real / norm, imag / norm], dim=1)
+        features = torch.stack([logmel[:, 0], logmel[:, 1], ild, real / norm, imag / norm], dim=1)
+        if self.temporal_maps:
+            mono = logmel.mean(dim=1)
+            delta = F.pad(mono[:, :, 1:] - mono[:, :, :-1], (1, 0))
+            features = torch.cat([features, delta[:, None], delta.clamp_min(0)[:, None]], dim=1)
+        return features
 
 
 def random_time_shift(x: torch.Tensor, probability: float) -> torch.Tensor:
@@ -291,7 +303,9 @@ def mirror_features(x: torch.Tensor, probability: float) -> torch.Tensor:
     if not mask.any():
         return x
     result = x.clone()
-    swapped = x[mask][:, [1, 0, 2, 3, 4]].clone()
+    swapped = x[mask].clone()
+    swapped[:, 0] = x[mask, 1]
+    swapped[:, 1] = x[mask, 0]
     swapped[:, 2].neg_()
     swapped[:, 4].neg_()
     result[mask] = swapped
@@ -325,10 +339,12 @@ class SpatialBlock(nn.Module):
 
 
 class LabelCNN(nn.Module):
-    def __init__(self, head: str, dropout: float):
+    def __init__(self, head: str, dropout: float, feature_mode: str = "none"):
         super().__init__()
         self.head_type = head
-        self.stem = ConvBNAct(5, CHANNELS[0], stride=2)
+        self.feature_mode = feature_mode
+        input_channels = 7 if feature_mode == "temporal_maps" else 5
+        self.stem = ConvBNAct(input_channels, CHANNELS[0], stride=2)
         self.blocks = nn.Sequential(*[
             SpatialBlock(a, b, stride)
             for a, b, stride in zip(CHANNELS[:-1], CHANNELS[1:], [1, 1, 2, 2, 1, 1])
@@ -347,6 +363,17 @@ class LabelCNN(nn.Module):
             head_features = channels * 2
         else:
             raise ValueError(head)
+        descriptor_dims = {"none": 0, "temporal_maps": 0, "temporal_desc": 11,
+                           "spectral_desc": 8, "combined_desc": 19}
+        descriptor_dim = descriptor_dims[feature_mode]
+        if descriptor_dim:
+            self.descriptor_projection = nn.Sequential(
+                nn.BatchNorm1d(descriptor_dim),
+                nn.Linear(descriptor_dim, 32),
+                nn.SiLU(),
+                nn.Dropout(dropout),
+            )
+            head_features += 32
         self.dropout = nn.Dropout(dropout)
         self.classifier = nn.Linear(head_features, len(CLASSES))
 
@@ -356,7 +383,65 @@ class LabelCNN(nn.Module):
         variance = (x.square().mean(dim=dims) - average.square()).clamp_min(1e-6)
         return torch.cat([average, variance.sqrt()], dim=1)
 
+    @staticmethod
+    def autocorrelation(envelope: torch.Tensor, lag: int) -> torch.Tensor:
+        centered = envelope - envelope.mean(dim=1, keepdim=True)
+        left, right = centered[:, :-lag], centered[:, lag:]
+        denominator = (left.square().mean(1) * right.square().mean(1)).sqrt().clamp_min(1e-8)
+        return (left * right).mean(1) / denominator
+
+    @classmethod
+    def temporal_descriptors(cls, inputs: torch.Tensor) -> torch.Tensor:
+        relative_db = ((inputs[:, :2] - 1.0) * 40.0).clamp(-80, 0)
+        power = torch.pow(10.0, relative_db / 10.0).mean(dim=1)
+        envelope = power.mean(dim=1)
+        envelope_mean = envelope.mean(dim=1).clamp_min(1e-8)
+        delta = power[:, :, 1:] - power[:, :, :-1]
+        delta_abs = delta.abs().mean(dim=1)
+        positive_flux = delta.clamp_min(0).mean(dim=1) / envelope_mean[:, None]
+        threshold = positive_flux.mean(1, keepdim=True) + positive_flux.std(1, keepdim=True, unbiased=False)
+        peaks = ((positive_flux[:, 1:-1] > positive_flux[:, :-2])
+                 & (positive_flux[:, 1:-1] >= positive_flux[:, 2:])
+                 & (positive_flux[:, 1:-1] > threshold)).float().mean(1)
+        return torch.stack([
+            envelope.amax(1) / envelope_mean,
+            envelope.std(1, unbiased=False) / envelope_mean,
+            *[cls.autocorrelation(envelope, lag) for lag in (5, 10, 20, 40)],
+            delta_abs.mean(1),
+            torch.quantile(delta_abs, 0.9, dim=1),
+            positive_flux.mean(1),
+            torch.quantile(positive_flux, 0.9, dim=1),
+            peaks,
+        ], dim=1)
+
+    @staticmethod
+    def spectral_descriptors(inputs: torch.Tensor) -> torch.Tensor:
+        relative_db = ((inputs[:, :2] - 1.0) * 40.0).clamp(-80, 0)
+        power = torch.pow(10.0, relative_db / 10.0).mean(dim=1)
+        total = power.sum(dim=(1, 2)).clamp_min(1e-8)
+        ratios = [power[:, lo:hi].sum(dim=(1, 2)) / total
+                  for lo, hi in ((0, 5), (5, 18), (18, 49), (49, 64))]
+        frequencies = torch.linspace(50 / 7800, 1, power.shape[1], device=power.device)
+        frame_sum = power.sum(1).clamp_min(1e-8)
+        centroid = (power * frequencies[None, :, None]).sum(1) / frame_sum
+        probability = power / frame_sum[:, None]
+        entropy = -(probability * probability.clamp_min(1e-12).log()).sum(1) / math.log(power.shape[1])
+        flatness = power.clamp_min(1e-12).log().mean(1).exp() / power.mean(1).clamp_min(1e-12)
+        return torch.stack([
+            *ratios,
+            centroid.mean(1),
+            centroid.std(1, unbiased=False),
+            flatness.mean(1),
+            entropy.mean(1),
+        ], dim=1)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        descriptor = None
+        if self.feature_mode in ("temporal_desc", "combined_desc"):
+            descriptor = self.temporal_descriptors(x)
+        if self.feature_mode in ("spectral_desc", "combined_desc"):
+            spectral = self.spectral_descriptors(x)
+            descriptor = spectral if descriptor is None else torch.cat([descriptor, spectral], dim=1)
         x = self.blocks(self.stem(x))
         if self.head_type == "global":
             pooled = self.stats(x, (2, 3))
@@ -373,6 +458,8 @@ class LabelCNN(nn.Module):
             mean = (temporal * weights).sum(dim=2)
             second = (temporal.square() * weights).sum(dim=2)
             pooled = torch.cat([mean, (second - mean.square()).clamp_min(1e-6).sqrt()], dim=1)
+        if descriptor is not None:
+            pooled = torch.cat([pooled, self.descriptor_projection(descriptor)], dim=1)
         return self.classifier(self.dropout(pooled))
 
 
@@ -396,7 +483,8 @@ def measure_mmac(model: nn.Module) -> float:
                 handles.append(layer.register_forward_hook(count))
         model.eval()
         with torch.no_grad():
-            model(torch.zeros(1, 5, 64, 201, device=next(model.parameters()).device))
+            channels = 7 if getattr(model, "feature_mode", "none") == "temporal_maps" else 5
+            model(torch.zeros(1, channels, 64, 201, device=next(model.parameters()).device))
     finally:
         for handle in handles:
             handle.remove()
@@ -495,8 +583,8 @@ def main() -> None:
         fit = fit.iloc[:cfg.limit_train].copy()
     if cfg.limit_valid:
         valid = valid.iloc[:cfg.limit_valid].copy()
-    model = LabelCNN(cfg.head, cfg.dropout).to(cfg.device)
-    extractor = FeatureExtractor().to(cfg.device).eval()
+    model = LabelCNN(cfg.head, cfg.dropout, cfg.feature_mode).to(cfg.device)
+    extractor = FeatureExtractor(cfg.feature_mode == "temporal_maps").to(cfg.device).eval()
     mmac = measure_mmac(model)
     parameters = sum(p.numel() for p in model.parameters())
     print(json.dumps({"config": asdict(cfg), "parameters": parameters, "mmac": mmac}, indent=2))

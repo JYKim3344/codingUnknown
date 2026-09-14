@@ -51,8 +51,8 @@ def main() -> None:
     train["class_idx"] = train.sound_class.map({v: i for i, v in enumerate(CLASSES)})
     if len(train) != 12000 or train.class_idx.isna().any():
         raise ValueError("Unexpected training data")
-    model = LabelCNN("global", cfg.dropout).cuda()
-    extractor = FeatureExtractor().cuda().eval()
+    model = LabelCNN("global", cfg.dropout, cfg.feature_mode).cuda()
+    extractor = FeatureExtractor(cfg.feature_mode == "temporal_maps").cuda().eval()
     loader = make_loader(train, cfg, shuffle=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)

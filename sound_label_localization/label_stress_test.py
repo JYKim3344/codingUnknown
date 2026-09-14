@@ -28,9 +28,10 @@ def evaluate(run: str, snr: float | None, seed: int) -> dict[str, object]:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     saved = checkpoint["config"]
     cfg = Config(name=f"stress_{run}", seed=seed, batch_size=64, workers=4)
-    model = LabelCNN(saved["head"], saved["dropout"]).cuda().eval()
+    feature_mode = saved.get("feature_mode", "none")
+    model = LabelCNN(saved["head"], saved["dropout"], feature_mode).cuda().eval()
     model.load_state_dict(checkpoint["state_dict"])
-    extractor = FeatureExtractor().cuda().eval()
+    extractor = FeatureExtractor(feature_mode == "temporal_maps").cuda().eval()
     _, valid = load_fixed_split()
     loader = make_loader(valid, cfg, shuffle=False)
     seed_everything(seed)

@@ -103,25 +103,34 @@ STAGE1 = "v4"
 # 아래 넷은 configure()가 정한다. 손 특징을 빼고 재는 실험("cascadeB_nohand")을 위해서다.
 USE_HAND = True
 HAND_DIM = len(HAND_NAMES)
+SEED_OFFSET = 0
+B_DATA = STAGE1          # B 학습 데이터 설정 (configure가 정한다)
 EXP_NAME = "v4+cascadeB"
 TAG = ("smoke_" if T.FAST_DEV_RUN else "") + "cascadeB"
 LOG_PATH = engine.WORK / f"{TAG}_train.log"
 
 
-def configure(use_hand=True):
-    """손 특징을 쓸지 정한다. 안 쓰면 이름에 _nohand가 붙어 결과 파일이 따로 저장된다.
+def configure(use_hand=True, seed_shift=0, b_data=STAGE1):
+    """B의 변형을 정한다. 변형마다 이름이 달라 결과 파일이 따로 저장된다.
 
-    왜 필요한가: 테스트 데이터의 손 특징 분포가 학습 데이터와 다르다(테스트가 더 시끄럽고
-    음정이 덜 선명하다). 손 특징은 절대값이라 이런 차이에 약하다. 손 특징 없이도 점수가
-    거의 같다면, 테스트에서는 없는 쪽이 더 안전하다.
+    use_hand   : False면 손 특징을 뺀다 (이름에 _nohand). 손 특징은 절대값이라 녹음 환경에
+                 약하고, 리더보드에서 빼는 쪽이 높았다 (0.72087 -> 0.73580).
+    seed_shift : 0이 아니면 학습 시드를 1000 x seed_shift 만큼 옮긴다 (이름에 _s2, _s3 ...).
+                 같은 설정으로 다시 학습했을 때 점수가 얼마나 흔들리는지 재는 용도 (try_seed.py).
+    b_data     : B의 학습 데이터 설정 이름. "v4"(기본) 또는 "v4+bgmix"(배경음 섞은 복사본을
+                 절반 섞어 학습, 이름에 _bgmix). 추론 구조는 같다.
     """
-    global USE_HAND, HAND_DIM, EXP_NAME, TAG, LOG_PATH
+    global USE_HAND, HAND_DIM, EXP_NAME, TAG, LOG_PATH, SEED_OFFSET, B_DATA
     USE_HAND = bool(use_hand)
     HAND_DIM = len(HAND_NAMES) if USE_HAND else 0
-    suffix = "" if USE_HAND else "_nohand"
+    B_DATA = b_data
+    suffix = ("" if USE_HAND else "_nohand") + (f"_s{seed_shift + 1}" if seed_shift else "")         + ("_" + b_data.split("+", 1)[1].replace("+", "_") if "+" in b_data else "")
+    SEED_OFFSET = 1000 * seed_shift          # 재학습 흔들림 재기용 (try_seed.py)
     EXP_NAME = "v4+cascadeB" + suffix
     TAG = ("smoke_" if T.FAST_DEV_RUN else "") + "cascadeB" + suffix
     LOG_PATH = engine.WORK / f"{TAG}_train.log"
+
+
 THRESHOLDS = (0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.01)   # 1.01 = 전부 2단계로
 MODES = ("교체", "평균")
 INPUT_SHAPE = (1, 64, 201)                                    # 모노 1채널
@@ -342,10 +351,10 @@ def report(true_class, true_az, fold_idx, S1c, S1a, S2c, mmac_b, mmac_total, par
 
 
 # -----------------------------------------------------------------------------
-def main(use_hand=True):
-    configure(use_hand)
+def main(use_hand=True, seed_shift=0, b_data=STAGE1):
+    configure(use_hand, seed_shift, b_data)
     started = time.time()
-    config, _ = engine.resolve_config(STAGE1)
+    config, _ = engine.resolve_config(B_DATA)       # B 학습 데이터 (1단계 v4 예측은 저장본을 읽는다)
     frame = T.train.reset_index(drop=True)
     if T.FAST_DEV_RUN:
         frame = frame.groupby(["sound_class", "azimuth"], sort=True).head(engine.N_SPLITS)
@@ -383,7 +392,7 @@ def main(use_hand=True):
         else:
             log(f"\n--- fold {k}: 학습 {len(fit_df)} / 검증 {len(val_df)} ---")
             hand = torch.from_numpy(normalize(raw_hand, fold_of != k)[:, :HAND_DIM]).to(T.DEVICE)
-            model, s2c = train_fold(f"fold {k}", engine.SEED + k, config, fit_df, val_df,
+            model, s2c = train_fold(f"fold {k}", engine.SEED + k + SEED_OFFSET, config, fit_df, val_df,
                                     hand, row_of, epochs)
             np.savez(pred_path, s2c=s2c)
             torch.save(model.state_dict(), engine.WORK / f"{TAG}_fold{k}_model.pt")
@@ -421,7 +430,8 @@ SUBMIT_THRESHOLD = 1.01
 SUBMIT_MODE = "평균"
 
 
-def run_submit(name="v5", use_hand=True, augment=None, stage1=STAGE1, reuse_b=None):
+def run_submit(name="v5", use_hand=True, augment=None, stage1=STAGE1, reuse_b=None,
+               seed=None, b_data=STAGE1):
     """1단계 전량 모델(저장본) + B 전량 학습 -> 테스트 5,000개 제출본.
 
     augment : B 학습 때 적용할 증강 (try_noise.FeatureNoise = 잡음 증강).
@@ -430,10 +440,10 @@ def run_submit(name="v5", use_hand=True, augment=None, stage1=STAGE1, reuse_b=No
     reuse_b : B 가중치 파일 경로. 있으면 B를 새로 학습하지 않고 그대로 쓴다.
               두 제출본이 1단계만 다르게 하려고 쓴다.
     """
-    configure(use_hand)
+    configure(use_hand, b_data=b_data)
     started = time.time()
     config, _ = engine.resolve_config(stage1)       # 1단계 모델용
-    b_config, _ = engine.resolve_config(STAGE1)     # B 학습 데이터용 (v4 설정. 잡음 복사본 안 씀)
+    b_config, _ = engine.resolve_config(b_data)     # B 학습 데이터 설정 ("v4" 또는 "v4+bgmix")
     stage1_tag = stage1.replace("+", "_")
     prefix = ("smoke_" if T.FAST_DEV_RUN else "") + name
     train = T.train.reset_index(drop=True)
@@ -452,7 +462,7 @@ def run_submit(name="v5", use_hand=True, augment=None, stage1=STAGE1, reuse_b=No
     else:
         log(f"  B 학습     : {len(train)}개 전량, {epochs}에폭, 마지막 가중치, "
             f"손 특징 {'사용' if USE_HAND else '안 씀'}, "
-            f"잡음 증강 {'사용' if augment is not None else '안 씀'}")
+            f"잡음 증강 {'사용' if augment is not None else '안 씀'}, 학습 데이터 {b_data}")
     log("=" * 86)
 
     # 1) 1단계: 이미 학습된 v4 전량 모델로 테스트 확률을 낸다.
@@ -490,7 +500,8 @@ def run_submit(name="v5", use_hand=True, augment=None, stage1=STAGE1, reuse_b=No
         model.load_state_dict(torch.load(reuse_b, map_location=T.DEVICE, weights_only=True))
         log(f"  B          : 저장된 {Path(reuse_b).name} 재사용 (새로 학습 안 함)")
     else:
-        model, _ = train_fold("전량", engine.SEED, b_config, train, None, hand_train,
+        model, _ = train_fold("전량", engine.SEED if seed is None else seed, b_config, train,
+                              None, hand_train,
                               train_rows, epochs, augment=augment)
     torch.save(model.state_dict(), engine.WORK / f"{prefix}_B_full_model.pt")
     s2c = predict(model, test_loader, hand_test, test_rows)

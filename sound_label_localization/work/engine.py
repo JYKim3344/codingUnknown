@@ -160,6 +160,7 @@ BASE = {
     # --- 증강 ---
     "lr_swap": False,           # 좌우반전 증강 (건우 버전이 추가한 것)
     "noise": 0.0,               # 잡음 복사본으로 학습할 확률. 0이면 끔 (try_noise.py가 복사본을 만든다)
+    "bgmix": 0.0,               # 배경음 섞은 복사본으로 학습할 확률. 0이면 끔 (try_bgmix.py가 만든다)
     # --- 손실 ---
     "soft_azimuth": None,       # None = 일반 CE, 숫자면 Soft CE의 sigma
     "label_smoothing": 0.0,
@@ -257,6 +258,10 @@ CONFIGS = {
     # 파형 단계에서 섞어야 해서 이렇게 한다. 복사본은 try_noise.py가 만든다.
     "noise": variant("noise", "잡음 섞은 복사본으로 학습 (샘플의 50%, SNR 5~25dB)",
                      noise=0.5),
+    # 배경음 섞기: 학습 데이터의 다른 소리(자기 방향을 가진 스테레오)를 작게 섞은 복사본.
+    # 수식 잡음(noise)은 리더보드에서 손해였다. 공지의 "배경음"은 실제 소리일 것이라 본다.
+    "bgmix": variant("bgmix", "다른 학습 소리를 작게 섞은 복사본으로 학습 (샘플의 50%, SNR 5~20dB)",
+                     bgmix=0.5),
 
     # --- 모델 ---
     "freqkeep4": variant("freqkeep4", "pooling에서 주파수 4대역 보존. 연산량 거의 안 듦",
@@ -382,12 +387,16 @@ def load_cache(config, split):
     return {"path": str(array_path), "row_of": {str(v): i for i, v in enumerate(ids)}}
 
 
-def noise_cache_files(config):
-    """학습용 잡음 복사본 (N, 복사본 수, 5, 64, 201) float16 과 그 id 목록."""
+COPY_KINDS = ("noise", "bgmix")   # 학습용 복사본 종류. 설정 이름과 파일 이름이 같다
+
+
+def noise_cache_files(config, kind="noise"):
+    """학습용 복사본 (N, 복사본 수, 5, 64, 201) float16 과 그 id 목록.
+    kind: "noise"(수식 잡음, try_noise.py) 또는 "bgmix"(배경음 섞기, try_bgmix.py)."""
     prefix = "smoke_" if T.FAST_DEV_RUN else ""
     key = cache_key(config)
-    return (CACHE_DIR / f"{prefix}{key}_train_noise.npy",
-            CACHE_DIR / f"{prefix}{key}_train_noise_ids.npy")
+    return (CACHE_DIR / f"{prefix}{key}_train_{kind}.npy",
+            CACHE_DIR / f"{prefix}{key}_train_{kind}_ids.npy")
 
 
 def mirror_one(features):
@@ -552,13 +561,17 @@ def make_dataset(frame, audio_dir, augment, config, split=None):
     """split이 주어지고 캐시가 있으면 미리 계산해 둔 특징을 쓴다."""
     cache = load_cache(config, split) if split else None
     noise = None
-    if augment and config.get("noise", 0) > 0:
-        noise_path, noise_ids = noise_cache_files(config)
+    kinds = [k for k in COPY_KINDS if config.get(k, 0) > 0]
+    if augment and kinds:
+        if len(kinds) > 1:
+            raise SystemExit(f"복사본 증강은 하나만 켤 수 있다: {kinds}")
+        kind = kinds[0]
+        noise_path, noise_ids = noise_cache_files(config, kind)
         if cache is None or not (noise_path.exists() and noise_ids.exists()):
-            raise SystemExit("잡음 복사본이 없다. try_candidates.py 목록에 'noise_v4'를 적어 돌리면 "
-                             "복사본부터 만든다 (try_noise.build_train_noise_copies).")
+            raise SystemExit(f"'{kind}' 복사본이 없다. noise는 try_noise.py, bgmix는 try_bgmix.py가 "
+                             "먼저 만든다 (try_candidates.py 목록에 'noise_v4' 또는 'bgmix').")
         noise = {"path": str(noise_path), "ids_path": str(noise_ids),
-                 "prob": float(config["noise"])}
+                 "prob": float(config[kind])}
     inner = AudioDataset(frame, audio_dir, augment, config, cache=cache, noise=noise)
     return ExtraChannelDataset(inner, config["extra"]) if config["extra"] else inner
 

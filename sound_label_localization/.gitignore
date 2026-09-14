@@ -1,6 +1,7 @@
 data/
 __pycache__/
 .ipynb_checkpoints/
+output/
 AGENTS.md
 *:Zone.Identifier
 *Zone.Identifier

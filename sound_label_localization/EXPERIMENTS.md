@@ -15,6 +15,106 @@
 
 * Azimuth 정확도는 ±5°·±10°·±20° 적중률의 평균이다. 독립 모델만 label·azimuth를 별도로 선택·평가했다.
 
+## Label 집중 개선 — 2026-09-14
+
+`label_experiments.py`는 test 파일을 열지 않고 `final_submission.ipynb`의 고정 9,600/2,400 split만 사용한다. Azimuth는 변경하지 않으며, 아래 1차 선별 지표는 Label Macro-F1이다.
+
+| 실험 | Head | 증강 | 최고 epoch | Label Macro-F1 | 정확도 | Label MMAC | 상태 |
+|---|---|---|---:|---:|---:|---:|---|
+| baseline_global_s17 | Global mean/std | 좌우 반전 | 43 | 0.820677 | 0.821250 | 60.455520 | 기준선 재현 |
+| noise_light_s17 | Global mean/std | 좌우 반전 + colored noise(p=0.5, SNR 10~30 dB) | 17 | **0.837441** | **0.837500** | 60.455520 | 유망 |
+| tpp_clean_s17 | Temporal pyramid mean/std(1/2/4) | 좌우 반전 | 9 | 0.805254 | 0.803333 | 60.472800 | 폐기 |
+| attention_clean_s17 | Attentive mean/std | 좌우 반전 | 9 | 0.796942 | 0.797083 | 60.667290 | 폐기 |
+| noise_mild_s17 | Global mean/std | 좌우 반전 + colored noise(p=0.35, SNR 15~35 dB) | 36 | 0.828583 | 0.829167 | 60.455520 | 보류 |
+| mask_s17 | Global mean/std | 좌우 반전 + 동일 채널 time/frequency mask(p=0.5) | 32 | 0.837221 | 0.837500 | 60.455520 | 유망 |
+| noise_mask_s17 | Global mean/std | 좌우 반전 + noise(p=0.5, 10~30 dB) + mask(p=0.25) | 48 | **0.844693** | **0.845417** | 60.455520 | 현재 최고 |
+| baseline_global_s29 | Global mean/std | 좌우 반전 | 22 | 0.821971 | 0.821667 | 60.455520 | 반복 기준선 |
+| noise_mask_s29 | Global mean/std | 좌우 반전 + noise(p=0.5, 10~30 dB) + mask(p=0.25) | 41 | 0.832496 | 0.832500 | 60.455520 | seed 재현 성공 |
+| noise_mask_ls05_s17 | Global mean/std | noise+mask + label smoothing 0.05 | 23 | 0.843183 | 0.842917 | 60.455520 | 보류 |
+
+### baseline_global_s17
+
+- 기존 seed 17, lr 0.001, weight decay 0.001, dropout 0.1, 최대 50 epoch 설정을 재현했다.
+- 기존 기록 0.820776과의 Macro-F1 차이는 -0.000099로 작다.
+- 실행 산출물: `output/label_experiments/baseline_global_s17/`.
+
+### noise_light_s17
+
+- 외부 음원 없이 white/저역 통과 Gaussian noise를 만들고, 공통·채널 독립 성분을 섞어 train waveform의 50%에 10~30 dB SNR로 적용했다. Validation과 test에는 증강하지 않았다.
+- 기준선 대비 Macro-F1 +0.016763, 정확도 +0.016250이며 validation loss도 0.932069에서 0.609547로 낮아졌다.
+- Speech F1은 0.778182→0.809107, engine F1은 0.765432→0.795527, footsteps F1은 0.734622→0.751613으로 개선됐다.
+- Footsteps recall은 0.696667→0.776667로 상승했지만 precision은 0.776952→0.728125로 하락했다. Macro-F1 개선과 별개로 과다 예측 문제는 남아 있다.
+- 실행 산출물: `output/label_experiments/noise_light_s17/`.
+
+### tpp_clean_s17
+
+- Backbone은 유지하고 시간축을 1/2/4개 구간으로 나눈 mean/std head만 비교했다.
+- 기준선 대비 Macro-F1 -0.015424로 하락했다. 음원 위치 이동에 대한 불변성을 약화하고 head 차원을 늘린 영향일 수 있으나, 단일 split 결과만으로 원인을 확정하지 않는다.
+- 실행 산출물: `output/label_experiments/tpp_clean_s17/`.
+
+### attention_clean_s17
+
+- 주파수 평균 후 학습된 시간 가중치로 mean/std를 계산했으나 기준선 대비 Macro-F1 -0.023735로 하락했다.
+- TPP와 attention이 모두 하락했으므로 이번 라운드에서는 기존 global pooling을 유지한다.
+- 실행 산출물: `output/label_experiments/attention_clean_s17/`.
+
+### noise_mild_s17
+
+- 기준선 대비 Macro-F1 +0.007906이지만 `noise_light_s17`보다 -0.008857 낮다.
+- 약한 noise도 효과는 있으나 이번 split에서는 p=0.5, SNR 10~30 dB 설정이 더 좋다.
+- 실행 산출물: `output/label_experiments/noise_mild_s17/`.
+
+### mask_s17
+
+- 모든 특징 채널에 같은 시간·주파수 mask를 적용해 채널 관계를 보존했다.
+- 기준선 대비 Macro-F1 +0.016544이며 `noise_light_s17`보다 -0.000219로 사실상 같은 단일 split 성능이다.
+- Footsteps precision/recall/F1은 0.735016/0.776667/0.755267로 noise 단독보다 precision과 F1이 조금 높다.
+- 실행 산출물: `output/label_experiments/mask_s17/`.
+
+### noise_mask_s17
+
+- Noise 단독에 절반 강도의 mask를 조합해 Macro-F1 0.844693을 기록했다. 기준선 대비 +0.024015, noise 단독 대비 +0.007252다.
+- Footsteps precision/recall/F1은 0.773649/0.763333/0.768456으로 noise 단독의 precision 하락을 회복했다.
+- Speech/engine/typing F1은 0.804270/0.809135/0.900990이다. 기준선 대비 speech +0.026088, engine +0.043703, typing +0.040990이다.
+- 모델 구조와 추론 연산량은 기준선과 동일하다. 실행 산출물: `output/label_experiments/noise_mask_s17/`.
+
+### Seed 반복 검증
+
+- Seed 17에서 baseline→noise+mask는 0.820677→0.844693(+0.024015)이다.
+- Seed 29에서 baseline→noise+mask는 0.821971→0.832496(+0.010525)이다.
+- 두 seed 평균은 baseline 0.821324, noise+mask 0.838594로 평균 +0.017270이며 두 seed에서 모두 개선됐다.
+- 동일 validation split의 초기화 반복이므로 미학습 환경 일반화를 직접 보장하지는 않는다.
+
+### noise_mask_ls05_s17
+
+- Label smoothing 0.05를 추가했으나 무규제 `noise_mask_s17`보다 Macro-F1이 0.001510 낮았다.
+- Calibration에는 이점이 있을 수 있으나 현재 선택 지표에서 근거가 없으므로 채택하지 않는다.
+- 실행 산출물: `output/label_experiments/noise_mask_ls05_s17/`.
+
+### 합성 잡음 stress test
+
+동일한 validation waveform과 stress seed를 사용해 baseline과 `noise_mask_s17`을 비교했다. 모델 선택에는 test 데이터나 Public 점수를 사용하지 않았다.
+
+| 평가 조건 | Baseline Macro-F1 | Noise+mask Macro-F1 | 차이 |
+|---|---:|---:|---:|
+| Clean | 0.820677 | 0.844693 | +0.024015 |
+| Colored noise 20 dB | 0.808851 | 0.841337 | +0.032486 |
+| Colored noise 10 dB | 0.732631 | 0.820973 | +0.088342 |
+| Colored noise 5 dB | 0.629514 | 0.772991 | +0.143476 |
+
+- 잡음이 강할수록 개선 폭이 커져 noise+mask 학습의 강건성 효과가 확인됐다.
+- Stress noise는 실제 test noise 분포의 추정치가 아니라 train-only 가설 검증용 합성 corruption이다.
+- 결과 파일: `output/label_experiments/stress_results.json`.
+
+### 전체 train 재학습 및 로컬 제출 후보
+
+- Seed 17/29의 validation 최고 epoch 48/41을 근거로 epoch 45를 사전에 고정하고 전체 train 12,000개를 `noise_mask_full_s17`로 재학습했다.
+- 최종 train 증강 조건은 좌우 반전 p=0.5, colored noise p=0.5·SNR 10~30 dB, 동일 채널 time/frequency mask p=0.25다.
+- 모델은 127,718 parameters, label 60.455520 MMAC이며 기존 azimuth와 합산하면 90.890848 MMAC로 구조·추론 비용이 바뀌지 않는다.
+- `submission_label_aug_full.csv`는 기존 `submission.csv`의 azimuth를 그대로 유지하고 전체 train label 모델의 예측만 적용했다. 5,000행 형식 검사를 통과했고 기존 label 중 1,153개가 변경됐다.
+- Kaggle에는 업로드하지 않았다. 모델: `output/label_experiments/noise_mask_full_s17/final_model.pt`.
+- SHA-256: 모델 `4599bbc280954e20b94d64dcfdb35c378c25baa37750542c0a115c09350eb4ff`, CSV `e21734bee1cd5bf54482bf48f1f7b0b1608fc8ebfeeca48f222c85ab1a336ebb`.
+
 ## 폐기 실험
 
 ### Micro-ACDNet label

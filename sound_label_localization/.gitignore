@@ -24,6 +24,8 @@ work/out/*
 !work/out/v6_submission.csv
 !work/out/v5_nohand_s2_submission.csv
 !work/out/v7_submission.csv
+!work/out/v8_submission.csv
+!work/out/v9_submission.csv
 !work/out/results.csv
 
 # 특징 캐시 (4.4 GB). build_cache.py 로 다시 만들면 된다

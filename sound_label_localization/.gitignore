@@ -27,6 +27,8 @@ work/out/*
 !work/out/v8_submission.csv
 !work/out/v9_submission.csv
 !work/out/v10_submission.csv
+!work/out/v10b_submission.csv
+!work/out/v10c_submission.csv
 !work/out/results.csv
 
 # 특징 캐시 (4.4 GB). build_cache.py 로 다시 만들면 된다
@@ -35,3 +37,6 @@ work/out/cache/
 *.npz
 *.pt
 *.tmp
+
+# 제출에 쓴 가중치는 보관한다 (수상 시 재현 의무). 전부 합쳐 14MB
+!work/out/*_full_model.pt

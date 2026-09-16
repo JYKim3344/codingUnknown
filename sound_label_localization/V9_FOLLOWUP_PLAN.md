@@ -39,6 +39,16 @@
 - 최종 판정: **성능 유지, Public 개선 근거 없음. v9을 기준선으로 유지한다.**
 - 현재 상태: **1순위 종료. 다음 우선순위는 사용자 동의 전까지 실행하지 않는다.**
 
+## 방향 분기 10 MMAC 경량화 결과
+
+- direction-roll 방향 분기의 채널을 기준 폭의 50%인 `(16, 24, 24, 32, 32, 48, 48, 64, 80)`로 축소했다.
+- 방향 분기는 `28.792692 → 9.896336 MMAC`(-65.63%), 전체 v9 추론량은 `98.937428 → 80.041072 MMAC`(-19.10%)로 줄었다.
+- 동일한 time-roll·48 epoch·5-fold 조건에서 OOF joint는 `0.843257 → 0.837579`(-0.005677), 방향 ±5°는 `93.725% → 92.283%`(-1.442%p)로 하락했다.
+- 방향 ±5°는 5/5 fold에서 하락했다. 사전 기준(joint -0.005 이내, ±5° -1.0%p 이내)을 둘 다 통과하지 못했다.
+- 판정: **10 MMAC 단일 방향 분기는 폐기**. 전체 학습과 Kaggle 제출 파일은 생성하지 않았다.
+- 재현 명령: `python v9_direction_roll_experiment.py --mode run --direction-budget-mmac 10`
+- 산출물: `output/v9_direction_roll_10mmac/run/report.json`, `oof_fold_results.csv`, fold 모델·예측 5세트.
+
 ## 수정된 우선순위
 
 | 순위 | 실험 | 바꾸는 요소 | 검증 방법 | 보수적 기대 효과 | 위험·판정 |
@@ -60,6 +70,7 @@
 - spectral/temporal descriptor와 pair specialist: 우리 검증과 Public에서 이득 없음 또는 하락.
 - colored noise·배경음 섞기: SON v5_noise/v6/v7이 Public에서 하락.
 - 방향 손실 폭, 방향 모델 폭 1.0, 추가 mask, GCC 단독: SON 로컬 실험에서 탈락.
+- direction-roll 방향 분기 10 MMAC 단일 모델: ±5° -1.442%p, joint -0.005677로 사전 기준 미달.
 
 ## 실행 순서
 

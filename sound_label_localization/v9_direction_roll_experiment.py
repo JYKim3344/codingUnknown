@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v9에서 방향 전용 모델에 시간 원형 이동만 추가해 5-fold와 제출본을 만든다."""
+"""v9 방향 전용 모델의 time-roll 학습과 MMAC 축소 실험을 재현한다."""
 
 from __future__ import annotations
 
@@ -19,11 +19,12 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
-def configure(mode: str) -> tuple[Path, Path, Path, str]:
+def configure(mode: str, direction_budget: float | None) -> tuple[Path, Path, Path, str]:
     smoke = mode == "smoke"
     baseline_oof = PROJECT_ROOT / "output" / "v9_reproduction" / ("smoke" if smoke else "oof")
     baseline_full = PROJECT_ROOT / "output" / "v9_reproduction" / ("smoke" if smoke else "full")
-    output = PROJECT_ROOT / "output" / "v9_direction_roll" / mode
+    experiment = "v9_direction_roll_10mmac" if direction_budget is not None else "v9_direction_roll"
+    output = PROJECT_ROOT / "output" / experiment / mode
     prefix = "smoke_" if smoke else ""
     output.mkdir(parents=True, exist_ok=True)
     os.environ["KAGGLE_DATA_DIR"] = str(PROJECT_ROOT / "data")
@@ -38,8 +39,18 @@ def configure(mode: str) -> tuple[Path, Path, Path, str]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("smoke", "run"), default="smoke")
+    parser.add_argument(
+        "--direction-budget-mmac",
+        type=float,
+        default=None,
+        help="방향 전용 분기의 엄격한 MMAC 상한. 설정 시 해당 예산 미만의 가장 큰 폭을 자동 선택한다.",
+    )
     args = parser.parse_args()
-    baseline_oof, baseline_full, output, prefix = configure(args.mode)
+    if args.direction_budget_mmac is not None and args.direction_budget_mmac <= 0:
+        parser.error("--direction-budget-mmac must be positive")
+    baseline_oof, baseline_full, output, prefix = configure(
+        args.mode, args.direction_budget_mmac
+    )
 
     import torch
     import torch.nn as nn
@@ -50,8 +61,7 @@ def main() -> None:
     import try_cascade_b as B
     import try_quick as Q
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA 환경이 필요합니다.")
+    cuda_available = torch.cuda.is_available()
 
     epochs = 1 if args.mode == "smoke" else 48
     log_path = output / "train.log"
@@ -60,6 +70,9 @@ def main() -> None:
         print(message, flush=True)
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(message + "\n")
+
+    if not cuda_available:
+        log("경고: CUDA를 사용할 수 없어 CPU로 실행합니다.")
 
     class RollDataset(Dataset):
         """기존 좌우반전·mask 뒤에 시간축 원형 이동 하나만 추가한다."""
@@ -78,7 +91,24 @@ def main() -> None:
             )
             return item
 
-    slim = tuple(int(round(channel * 0.95)) for channel in T.DEFAULT_CHANNELS)
+    default_slim = tuple(int(round(channel * 0.95)) for channel in T.DEFAULT_CHANNELS)
+
+    if args.direction_budget_mmac is None:
+        slim = default_slim
+    else:
+        # 라벨을 보지 않고 연산량만으로 예산 미만 최대 채널 폭을 결정한다.
+        width_candidates = []
+        for percent in range(5, 96):
+            channels = tuple(
+                max(4, int(round(channel * percent / 100)))
+                for channel in T.DEFAULT_CHANNELS
+            )
+            mmac = engine.count_mmac(engine.SpatialCNN(5, channels, 1, None), (5, 64, 201))
+            if mmac < args.direction_budget_mmac:
+                width_candidates.append((mmac, channels, percent))
+        if not width_candidates:
+            raise RuntimeError(f"MMAC 예산 {args.direction_budget_mmac}에 맞는 모델이 없습니다.")
+        _, slim, selected_percent = max(width_candidates, key=lambda item: item[0])
 
     def build_direction():
         return engine.SpatialCNN(5, slim, 1, None)
@@ -150,7 +180,23 @@ def main() -> None:
     )
     if total_mmac >= engine.MMAC_LIMIT:
         raise RuntimeError(f"MMAC 제한 위반: {total_mmac:.6f}")
-    log(f"mode={args.mode} epochs={epochs} total_mmac={total_mmac:.6f}")
+    if args.direction_budget_mmac is not None and direction_mmac >= args.direction_budget_mmac:
+        raise RuntimeError(
+            f"방향 분기 MMAC 제한 위반: {direction_mmac:.6f} >= "
+            f"{args.direction_budget_mmac:.6f}"
+        )
+    width_text = (
+        f" selected_width={selected_percent}% channels={slim}"
+        if args.direction_budget_mmac is not None else f" channels={slim}"
+    )
+    log(
+        f"mode={args.mode} epochs={epochs} direction_mmac={direction_mmac:.6f} "
+        f"total_mmac={total_mmac:.6f}{width_text}"
+    )
+
+    artifact_stem = (
+        "direction_roll_10mmac" if args.direction_budget_mmac is not None else "direction_roll"
+    )
 
     fold_rows = []
     parts = []
@@ -162,8 +208,8 @@ def main() -> None:
     for fold in range(engine.N_SPLITS):
         fit = frame[fold_of != fold].reset_index(drop=True)
         validation = frame[fold_of == fold].reset_index(drop=True)
-        prediction_path = output / f"direction_roll_fold{fold}_pred.npz"
-        model_path = output / f"direction_roll_fold{fold}_model.pt"
+        prediction_path = output / f"{artifact_stem}_fold{fold}_pred.npz"
+        model_path = output / f"{artifact_stem}_fold{fold}_model.pt"
         if prediction_path.exists():
             roll_azimuth = np.load(prediction_path, allow_pickle=False)["azimuth"]
             log(f"fold {fold}: 저장 예측 재사용")
@@ -179,13 +225,23 @@ def main() -> None:
         baseline_path = baseline_oof / f"{prefix}oof_v89_fold{fold}_pred.npz"
         baseline = np.load(baseline_path, allow_pickle=False)
         class_prob = (baseline["up_c"] + baseline["student"]) / 2
-        base_azimuth = (baseline["up_a"] + baseline["dir_a"]) / 2
+        if args.direction_budget_mmac is None:
+            base_direction_prob = baseline["dir_a"]
+        else:
+            reference_path = (
+                PROJECT_ROOT / "output" / "v9_direction_roll" / args.mode
+                / f"direction_roll_fold{fold}_pred.npz"
+            )
+            if not reference_path.exists():
+                raise FileNotFoundError(f"기준 direction-roll 예측이 없습니다: {reference_path}")
+            base_direction_prob = np.load(reference_path, allow_pickle=False)["azimuth"]
+        base_azimuth = (baseline["up_a"] + base_direction_prob) / 2
         candidate_azimuth = (baseline["up_a"] + roll_azimuth) / 2
         true_class = validation["sound_class"].astype(str).to_numpy()
         true_azimuth = validation["azimuth"].astype(int).to_numpy()
         base_metrics = metrics(true_class, true_azimuth, class_prob, base_azimuth)
         candidate_metrics = metrics(true_class, true_azimuth, class_prob, candidate_azimuth)
-        base_direction = metrics(true_class, true_azimuth, class_prob, baseline["dir_a"])
+        base_direction = metrics(true_class, true_azimuth, class_prob, base_direction_prob)
         roll_direction = metrics(true_class, true_azimuth, class_prob, roll_azimuth)
         fold_rows.append(
             {
@@ -223,14 +279,28 @@ def main() -> None:
         combined["class_prob"], combined["candidate_azimuth"]
     )
     improved_folds = sum(row["azimuth_5_delta"] > 0 for row in fold_rows)
-    acceptance = {
-        "azimuth_5_improved_in_4_of_5_folds": improved_folds >= 4,
-        "azimuth_5_gain_at_least_0_5pp": (
-            candidate_oof["azimuth_5"] - base_oof["azimuth_5"] >= 0.5
-        ),
-        "joint_noninferior_within_0_002": candidate_oof["joint"] - base_oof["joint"] >= -0.002,
-        "mmac_under_100": total_mmac < engine.MMAC_LIMIT,
-    }
+    if args.direction_budget_mmac is None:
+        acceptance = {
+            "azimuth_5_improved_in_4_of_5_folds": improved_folds >= 4,
+            "azimuth_5_gain_at_least_0_5pp": (
+                candidate_oof["azimuth_5"] - base_oof["azimuth_5"] >= 0.5
+            ),
+            "joint_noninferior_within_0_002": (
+                candidate_oof["joint"] - base_oof["joint"] >= -0.002
+            ),
+            "mmac_under_100": total_mmac < engine.MMAC_LIMIT,
+        }
+    else:
+        acceptance = {
+            "azimuth_5_drop_at_most_1pp": (
+                candidate_oof["azimuth_5"] - base_oof["azimuth_5"] >= -1.0
+            ),
+            "joint_drop_at_most_0_005": (
+                candidate_oof["joint"] - base_oof["joint"] >= -0.005
+            ),
+            "direction_mmac_under_budget": direction_mmac < args.direction_budget_mmac,
+            "total_mmac_under_100": total_mmac < engine.MMAC_LIMIT,
+        }
     pd.DataFrame(fold_rows).to_csv(output / "oof_fold_results.csv", index=False)
     log(json.dumps({"base": base_oof, "candidate": candidate_oof,
                     "acceptance": acceptance}, ensure_ascii=False, indent=2))
@@ -239,7 +309,30 @@ def main() -> None:
     test = T.test_run.reset_index(drop=True)
     if args.mode == "smoke":
         train = train.groupby(["sound_class", "azimuth"], sort=True).head(2).reset_index(drop=True)
-    full_model_path = output / "direction_roll_full_model.pt"
+    if not all(acceptance.values()):
+        report = {
+            "experiment": artifact_stem,
+            "mode": args.mode,
+            "change": "direction-only time-roll model width reduction",
+            "epochs": epochs,
+            "channels": slim,
+            "selected_width_percent": (
+                selected_percent if args.direction_budget_mmac is not None else 95
+            ),
+            "mmac": {"direction": direction_mmac, "total": total_mmac},
+            "folds": fold_rows,
+            "oof": {"baseline": base_oof, "candidate": candidate_oof},
+            "acceptance": acceptance,
+            "passed": False,
+            "submission": None,
+        }
+        (output / "report.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        log("사전 승격 기준을 통과하지 못해 전체 학습과 제출 생성을 중단합니다.")
+        return
+
+    full_model_path = output / f"{artifact_stem}_full_model.pt"
     if full_model_path.exists():
         full_model = build_direction().to(T.DEVICE)
         full_model.load_state_dict(torch.load(full_model_path, map_location=T.DEVICE, weights_only=True))
@@ -279,7 +372,11 @@ def main() -> None:
             "azimuth": engine.AZ[azimuth_prob.argmax(1)].astype(int),
         }
     )
-    submission_path = output / "submission_v9_direction_roll.csv"
+    submission_name = (
+        "submission_v9_direction_roll_10mmac.csv"
+        if args.direction_budget_mmac is not None else "submission_v9_direction_roll.csv"
+    )
+    submission_path = output / submission_name
     submission.to_csv(submission_path, index=False)
     sample = T.sample.copy()
     if args.mode == "smoke":
@@ -296,12 +393,20 @@ def main() -> None:
     if not all(checks.values()):
         raise RuntimeError(f"제출 검증 실패: {checks}")
     report = {
-        "experiment": "v9_direction_roll",
+        "experiment": artifact_stem,
         "mode": args.mode,
         "baseline_source_commit": "b3dcedf",
         "evidence_commit": "52fd790",
-        "change": "direction-only model training adds time-axis circular roll",
+        "change": (
+            "direction-only time-roll model width reduction"
+            if args.direction_budget_mmac is not None
+            else "direction-only model training adds time-axis circular roll"
+        ),
         "epochs": epochs,
+        "channels": slim,
+        "selected_width_percent": (
+            selected_percent if args.direction_budget_mmac is not None else 95
+        ),
         "mmac": {"direction": direction_mmac, "total": total_mmac},
         "folds": fold_rows,
         "oof": {"baseline": base_oof, "candidate": candidate_oof},

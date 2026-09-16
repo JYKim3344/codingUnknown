@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""c1 이후의 개선 실험. v9 기준선 runtime과 저장된 fold 산출물을 그대로 재사용한다.
+
+각 실험은 한 요소만 바꾸고, 5-fold OOF 예측을 output/improve/<name>/ 에 남긴다.
+채점·결합은 fuse.py가 담당한다(연산량이 늘지 않는 결합만 쓴다).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+BASE_OOF = PROJECT_ROOT / "output" / "v9_reproduction" / "oof"
+BASE_FULL = PROJECT_ROOT / "output" / "v9_reproduction" / "full"
+ROLL_RUN = PROJECT_ROOT / "output" / "v9_direction_roll" / "run"
+IMPROVE_ROOT = PROJECT_ROOT / "output" / "improve"
+
+os.environ["KAGGLE_DATA_DIR"] = str(PROJECT_ROOT / "data")
+os.environ["KAGGLE_WORK_DIR"] = str(BASE_OOF)
+os.environ["NOTEBOOK_NUM_WORKERS"] = os.environ.get("V9_WORKERS", "4")
+os.environ.setdefault("FAST_DEV_RUN", "0")
+os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
+sys.path.insert(0, str(BASE_OOF / "runtime"))
+
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+from torch.utils.data import DataLoader  # noqa: E402
+
+import engine  # noqa: E402
+import gunwoo as T  # noqa: E402
+import try_cascade_b as B  # noqa: E402
+import try_quick as Q  # noqa: E402
+
+SEED = engine.SEED
+N_SPLITS = engine.N_SPLITS
+AZ = engine.AZ
+CLASS_NAMES = engine.CLASS_NAMES
+
+
+# -----------------------------------------------------------------------------
+# 파형 단계 증강 — 특징 추출 전에 섞어야 좌우 채널 관계까지 반영된다
+# -----------------------------------------------------------------------------
+def colored_stereo_noise(wave: torch.Tensor, snr_min: float, snr_max: float) -> torch.Tensor:
+    """공통 성분과 채널 독립 성분을 섞은 색 잡음을 지정 SNR로 더한다."""
+    samples = wave.shape[-1]
+    common = torch.randn(1, samples)
+    independent = torch.randn_like(wave)
+    kernel = random.choice((1, 5, 17))
+    if kernel > 1:
+        common = F.avg_pool1d(common[None], kernel, 1, kernel // 2)[0]
+        independent = F.avg_pool1d(independent[None], kernel, 1, kernel // 2)[0]
+    mix = random.random() * 0.8
+    noise = math.sqrt(mix) * common + math.sqrt(1.0 - mix) * independent
+    noise_rms = noise.square().mean().sqrt().clamp_min(1e-8)
+    signal_rms = wave.square().mean().sqrt().clamp_min(1e-5)
+    snr = random.uniform(snr_min, snr_max)
+    scale = signal_rms * (10.0 ** (-snr / 20.0)) / noise_rms
+    return (wave + scale * noise).clamp(-1.0, 1.0)
+
+
+def common_eq_curve(n_mels: int, depth_db: float) -> torch.Tensor:
+    """멜 축 위의 매끄러운 임의 이득 곡선. 좌우에 똑같이 더하므로 ILD·IPD는 그대로다."""
+    knots = torch.randn(5) * depth_db
+    curve = F.interpolate(knots[None, None], size=n_mels, mode="linear",
+                          align_corners=True)[0, 0]
+    return curve - curve.mean()
+
+
+class WaveAugmentDataset(engine.AudioDataset):
+    """v9의 AudioDataset과 같되 파형 단계 잡음과 좌우 공통 EQ를 선택적으로 넣는다."""
+
+    def __init__(self, *args, noise_prob=0.0, snr_range=(10.0, 30.0),
+                 eq_prob=0.0, eq_depth_db=4.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.noise_prob = float(noise_prob)
+        self.snr_range = snr_range
+        self.eq_prob = float(eq_prob)
+        self.eq_depth_db = float(eq_depth_db)
+
+    def __getitem__(self, index):
+        row = self.manifest.iloc[index]
+        azimuth_value = int(row["azimuth"]) if self.has_targets else 0
+        swap = self.augment and self.lr_swap and random.random() < 0.5
+
+        waveform, sample_rate = T.load_audio(self.audio_dir / str(row["filename"]))
+        target_rate = int(self.feature_config["sample_rate"])
+        target_samples = int(round(target_rate * float(self.feature_config["clip_seconds"])))
+        waveform = T.prepare_waveform(waveform, sample_rate, target_rate, target_samples,
+                                      random_crop=self.augment)
+        if swap:
+            waveform = torch.flip(waveform, dims=[0])
+        if self.augment and self.noise_prob and random.random() < self.noise_prob:
+            waveform = colored_stereo_noise(waveform, *self.snr_range)
+        features = T.extract_spatial_features(waveform, target_rate, self.feature_config)
+        if self.augment and self.eq_prob and random.random() < self.eq_prob:
+            # 좌우 로그멜에 동일한 곡선을 더한다. ILD·cos/sin IPD 채널은 건드리지 않는다.
+            curve = common_eq_curve(features.shape[-2], self.eq_depth_db)
+            gain = (2.0 * curve / float(self.feature_config["dynamic_range_db"]))[:, None]
+            features[0] = (features[0] + gain).clamp(-1.0, 1.0)
+            features[1] = (features[1] + gain).clamp(-1.0, 1.0)
+        if swap:
+            azimuth_value = -azimuth_value
+        if self.augment:
+            features = T.apply_time_frequency_mask(features)
+
+        item = {"features": features, "id": str(row["id"])}
+        if self.has_targets:
+            item["class_idx"] = self.class_to_index[str(row["sound_class"])]
+            item["azimuth_idx"] = self.azimuth_to_index[azimuth_value]
+        return item
+
+
+class RollDataset(torch.utils.data.Dataset):
+    """v9 direction-roll과 같은 시간축 원형 이동."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __len__(self):
+        return len(self.inner)
+
+    def __getitem__(self, index):
+        item = self.inner[index]
+        features = item["features"]
+        item["features"] = torch.roll(features, random.randint(0, features.shape[-1] - 1),
+                                      dims=-1)
+        return item
+
+
+def augmented_loader(frame, seed, *, noise_prob=0.0, snr_range=(10.0, 30.0),
+                     eq_prob=0.0, eq_depth_db=4.0, roll=False):
+    config, _ = engine.resolve_config("v4")
+    dataset = WaveAugmentDataset(frame, T.train_audio, True, config,
+                                 noise_prob=noise_prob, snr_range=snr_range,
+                                 eq_prob=eq_prob, eq_depth_db=eq_depth_db)
+    if roll:
+        dataset = RollDataset(dataset)
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    return DataLoader(dataset, shuffle=True, generator=generator, **engine.LOADER_OPTS), generator
+
+
+def plain_loader(frame, audio_dir, split):
+    config, _ = engine.resolve_config("v4")
+    return DataLoader(engine.make_dataset(frame, audio_dir, False, config, split),
+                      shuffle=False, **engine.LOADER_OPTS)
+
+
+# -----------------------------------------------------------------------------
+# 공통 유틸
+# -----------------------------------------------------------------------------
+def folds():
+    frame = T.train.reset_index(drop=True)
+    fold_of = engine.kfold_split(frame, N_SPLITS, SEED)
+    return frame, fold_of
+
+
+def make_logger(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def log(message=""):
+        print(message, flush=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(message + "\n")
+    return log
+
+
+def load_extra_mono_teacher(fold: int | None, source: str):
+    """앞선 실험의 학생을 선생으로 다시 쓴다(born-again). fold가 None이면 전량 가중치."""
+    path = IMPROVE_ROOT / source / ("full_model.pt" if fold is None else f"fold{fold}_model.pt")
+    if not path.exists():
+        raise FileNotFoundError(f"추가 mono 선생 가중치가 없다: {path}")
+    B.configure(use_hand=False)
+    model = B.MonoTCN(0).to(T.DEVICE)
+    model.load_state_dict(torch.load(path, map_location=T.DEVICE, weights_only=True))
+    return model
+
+
+def load_teachers(fold: int):
+    """v9 증류에 쓴 선생 B 3개를 저장본에서 그대로 불러온다."""
+    B.configure(use_hand=False)
+    paths = [BASE_OOF / f"cascadeB_nohand_fold{fold}_model.pt",
+             BASE_OOF / f"oof_fold{fold}_teacher_{SEED + fold + 1000}.pt",
+             BASE_OOF / f"oof_fold{fold}_teacher_{SEED + fold + 2000}.pt"]
+    teachers = []
+    for path in paths:
+        if not path.exists():
+            raise FileNotFoundError(f"선생 모델이 없다: {path}")
+        model = B.MonoTCN(0).to(T.DEVICE)
+        model.load_state_dict(torch.load(path, map_location=T.DEVICE, weights_only=True))
+        teachers.append(model)
+    return teachers
+
+
+def load_stereo_teacher(fold: int | None, source: str):
+    """V4Up 선생. fold가 None이면 전량 학습 가중치를 쓴다."""
+    path = (IMPROVE_ROOT / source / ("full_model.pt" if fold is None
+                                     else f"fold{fold}_model.pt")
+            if source != "v9" else
+            BASE_FULL / "v4up48_full_model.pt")
+    if source == "v9" and fold is not None:
+        raise FileNotFoundError("v9 V4Up은 fold별 가중치를 저장하지 않았다. v4up_* 실험을 쓴다.")
+    if not path.exists():
+        raise FileNotFoundError(f"V4Up 선생 가중치가 없다: {path}")
+    model = Q.V4Up().to(T.DEVICE)
+    model.load_state_dict(torch.load(path, map_location=T.DEVICE, weights_only=True))
+    return model
+
+
+def train_student(teachers, fit_frame, seed, epochs, log, label,
+                  stereo_teachers=(), mixup_alpha=0.0, **aug):
+    """v9 학생 B와 같은 증류 설정. 다른 점은 학습 입력 증강과 선생 구성뿐이다."""
+    B.configure(use_hand=False)
+    hand = torch.zeros(len(fit_frame), 0, device=T.DEVICE)
+    fit_row = {i: n for n, i in enumerate(fit_frame["id"].astype(str))}
+    fit_plain = plain_loader(fit_frame, T.train_audio, "train")
+    probs = [B.predict(m, fit_plain, hand, fit_row) for m in teachers]
+    probs += [engine.predict(m, fit_plain, False)[0] for m in stereo_teachers]
+    teacher_fit = np.mean(probs, axis=0)
+    log(f"  선생 {len(probs)}개 평균 (mono {len(teachers)} + stereo {len(stereo_teachers)})")
+    teacher_t = torch.from_numpy(teacher_fit).float().to(T.DEVICE)
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    student = B.MonoTCN(0).to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, **aug)
+    optimizer = torch.optim.AdamW(student.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    for epoch in range(1, epochs + 1):
+        generator.manual_seed(seed * 1000 + epoch)
+        student.train()
+        total, count = 0.0, 0
+        for batch in loader:
+            x = B.to_mono(batch["features"].to(T.DEVICE, non_blocking=True))
+            y = batch["class_idx"].to(T.DEVICE, non_blocking=True)
+            rows = torch.as_tensor([fit_row[str(i)] for i in batch["id"]], device=T.DEVICE)
+            if mixup_alpha > 0.0:
+                lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+                perm = torch.randperm(len(x), device=x.device)
+                logits = student(lam * x + (1 - lam) * x[perm])
+                soft = F.softmax(torch.log(teacher_t[rows] + 1e-8) / Q.DISTILL_T, dim=-1)
+                soft_b = F.softmax(torch.log(teacher_t[rows[perm]] + 1e-8) / Q.DISTILL_T, dim=-1)
+                log_p = F.log_softmax(logits / Q.DISTILL_T, dim=-1)
+                kd = (lam * F.kl_div(log_p, soft, reduction="batchmean")
+                      + (1 - lam) * F.kl_div(log_p, soft_b, reduction="batchmean")) \
+                    * Q.DISTILL_T ** 2
+                hard = lam * F.cross_entropy(logits, y) + (1 - lam) * F.cross_entropy(logits, y[perm])
+                loss = (1 - Q.DISTILL_WEIGHT) * hard + Q.DISTILL_WEIGHT * kd
+            else:
+                logits = student(x)
+                soft = F.softmax(torch.log(teacher_t[rows] + 1e-8) / Q.DISTILL_T, dim=-1)
+                kd = F.kl_div(F.log_softmax(logits / Q.DISTILL_T, dim=-1), soft,
+                              reduction="batchmean") * Q.DISTILL_T ** 2
+                loss = (1 - Q.DISTILL_WEIGHT) * F.cross_entropy(logits, y) + Q.DISTILL_WEIGHT * kd
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 5.0)
+            optimizer.step()
+            total += float(loss.detach()) * len(x)
+            count += len(x)
+        scheduler.step()
+        if epoch % 8 == 0 or epoch == epochs:
+            log(f"  [{label}] epoch {epoch:02d}/{epochs} loss={total / count:.4f}")
+    return student
+
+
+def predict_student(student, frame, audio_dir, split):
+    hand = torch.zeros(len(frame), 0, device=T.DEVICE)
+    row_of = {i: n for n, i in enumerate(frame["id"].astype(str))}
+    return B.predict(student, plain_loader(frame, audio_dir, split), hand, row_of)
+
+
+def train_direction(fit_frame, seed, epochs, log, label, channels, **aug):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    model = engine.SpatialCNN(5, channels, 1, None).to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, **aug)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    loss_fn = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
+    for epoch in range(1, epochs + 1):
+        generator.manual_seed(seed * 1000 + epoch)
+        model.train()
+        total, count = 0.0, 0
+        for batch in loader:
+            features = batch["features"].to(T.DEVICE, non_blocking=True)
+            _, logits = model(features)
+            loss = loss_fn(logits, batch["azimuth_idx"].to(T.DEVICE, non_blocking=True))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            total += float(loss.detach()) * len(features)
+            count += len(features)
+        scheduler.step()
+        if epoch % 8 == 0 or epoch == epochs:
+            log(f"  [{label}] epoch {epoch:02d}/{epochs} loss={total / count:.4f}")
+    return model
+
+
+def train_mono_teacher(fit_frame, seed, epochs, log, label, **aug):
+    """선생 B 한 개를 학습한다. v9 선생과 같은 설정이고 학습 입력 증강만 다르다."""
+    B.configure(use_hand=False)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    model = B.MonoTCN(0).to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, **aug)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    criterion = torch.nn.CrossEntropyLoss()
+    for epoch in range(1, epochs + 1):
+        generator.manual_seed(seed * 1000 + epoch)
+        model.train()
+        total, count = 0.0, 0
+        for batch in loader:
+            x = B.to_mono(batch["features"].to(T.DEVICE, non_blocking=True))
+            loss = criterion(model(x), batch["class_idx"].to(T.DEVICE, non_blocking=True))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            total += float(loss.detach()) * len(x)
+            count += len(x)
+        scheduler.step()
+        if epoch % 12 == 0 or epoch == epochs:
+            log(f"  [{label}] epoch {epoch:02d}/{epochs} loss={total / count:.4f}")
+    return model
+
+
+def noisy_teachers(fit_frame, fold, log, name, output, epochs, **aug):
+    """잡음 증강으로 선생 B 3개를 학습한다(저장본이 있으면 재사용)."""
+    teachers = []
+    for shift in (0, 1000, 2000):
+        seed = SEED + (fold if fold is not None else 0) + shift
+        tag = "full" if fold is None else f"fold{fold}"
+        path = output / f"teacher_{tag}_{seed}.pt"
+        B.configure(use_hand=False)
+        model = B.MonoTCN(0).to(T.DEVICE)
+        if path.exists():
+            model.load_state_dict(torch.load(path, map_location=T.DEVICE, weights_only=True))
+            log(f"  선생 {seed}: 저장본 사용")
+        else:
+            model = train_mono_teacher(fit_frame, seed, epochs, log, f"{name}-선생{seed}", **aug)
+            torch.save(model.state_dict(), path)
+        teachers.append(model)
+    return teachers
+
+
+def train_direction_aux(fit_frame, seed, epochs, log, label, channels, aux_weight, **aug):
+    """방향 전용 모델에 작은 가중치의 클래스 손실을 더해 sound_head도 학습시킨다.
+
+    sound_head(160x8 = 0.00128 MMAC)는 이미 구조 안에 있으므로 추론 연산량은
+    사실상 그대로다. v9은 이 머리를 쓰지 않고 버렸다.
+    """
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    model = engine.SpatialCNN(5, channels, 1, None).to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, **aug)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    az_loss = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
+    class_loss = torch.nn.CrossEntropyLoss()
+    for epoch in range(1, epochs + 1):
+        generator.manual_seed(seed * 1000 + epoch)
+        model.train()
+        total, count = 0.0, 0
+        for batch in loader:
+            features = batch["features"].to(T.DEVICE, non_blocking=True)
+            c, a = model(features)
+            loss = az_loss(a, batch["azimuth_idx"].to(T.DEVICE, non_blocking=True)) \
+                + aux_weight * class_loss(c, batch["class_idx"].to(T.DEVICE, non_blocking=True))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            total += float(loss.detach()) * len(features)
+            count += len(features)
+        scheduler.step()
+        if epoch % 8 == 0 or epoch == epochs:
+            log(f"  [{label}] epoch {epoch:02d}/{epochs} loss={total / count:.4f}")
+    return model
+
+
+def train_v4up(fit_frame, seed, epochs, log, label, **aug):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    model = Q.V4Up().to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, **aug)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    az_loss = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
+    class_loss = torch.nn.CrossEntropyLoss()
+    for epoch in range(1, epochs + 1):
+        generator.manual_seed(seed * 1000 + epoch)
+        model.train()
+        total, count = 0.0, 0
+        for batch in loader:
+            features = batch["features"].to(T.DEVICE, non_blocking=True)
+            c, a = model(features)
+            loss = class_loss(c, batch["class_idx"].to(T.DEVICE, non_blocking=True)) \
+                + az_loss(a, batch["azimuth_idx"].to(T.DEVICE, non_blocking=True))
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            total += float(loss.detach()) * len(features)
+            count += len(features)
+        scheduler.step()
+        if epoch % 8 == 0 or epoch == epochs:
+            log(f"  [{label}] epoch {epoch:02d}/{epochs} loss={total / count:.4f}")
+    return model
+
+
+# -----------------------------------------------------------------------------
+# 실험 정의
+# -----------------------------------------------------------------------------
+SLIM95 = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
+
+EXPERIMENTS = {
+    # 학생 B(클래스)만 바꾼다
+    "student_noise": dict(kind="student", epochs=48,
+                          aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_noise_eq": dict(kind="student", epochs=48,
+                             aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0),
+                                      eq_prob=0.5, eq_depth_db=4.0)),
+    "student_eq": dict(kind="student", epochs=48, aug=dict(eq_prob=0.5, eq_depth_db=4.0)),
+    "student_noise_hetero": dict(kind="student", epochs=48, stereo_teacher="v4up_eq",
+                                 aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_hetero": dict(kind="student", epochs=48, stereo_teacher="v4up_eq", aug={}),
+    "student_noise_teachers": dict(kind="student", epochs=48, teacher_epochs=24,
+                                   noisy_teachers=True,
+                                   aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_noise_96ep": dict(kind="student", epochs=96,
+                               aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_noise_mixup": dict(kind="student", epochs=48, mixup_alpha=0.4,
+                                aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_noise_born": dict(kind="student", epochs=48, mono_teacher="student_noise",
+                               aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    # 방향 전용만 바꾼다 (기준은 direction-roll)
+    "direction_roll_eq": dict(kind="direction", epochs=48, channels=SLIM95,
+                              aug=dict(roll=True, eq_prob=0.5, eq_depth_db=4.0)),
+    "direction_aux02": dict(kind="direction_aux", epochs=48, channels=SLIM95,
+                            aux_weight=0.2, aug=dict(roll=True)),
+    "direction_aux05": dict(kind="direction_aux", epochs=48, channels=SLIM95,
+                            aux_weight=0.5, aug=dict(roll=True)),
+    "direction_roll_96ep": dict(kind="direction", epochs=96, channels=SLIM95,
+                                aug=dict(roll=True)),
+    "direction_roll_s29": dict(kind="direction", epochs=48, channels=SLIM95,
+                               seed_shift=12, aug=dict(roll=True)),
+    # V4Up만 바꾼다
+    "v4up_roll": dict(kind="v4up", epochs=48, aug=dict(roll=True)),
+    "v4up_eq": dict(kind="v4up", epochs=48, aug=dict(eq_prob=0.5, eq_depth_db=4.0)),
+}
+
+
+def run_experiment(name: str, folds_to_run):
+    spec = EXPERIMENTS[name]
+    output = PROJECT_ROOT / "output" / "improve" / name
+    output.mkdir(parents=True, exist_ok=True)
+    log = make_logger(output / "train.log")
+    frame, fold_of = folds()
+    kind = spec["kind"]
+    shift = spec.get("seed_shift", 0)
+    log(f"=== {name} ({kind}) 시작 {time.strftime('%Y-%m-%d %H:%M:%S')} 장치 {T.DEVICE} ===")
+
+    for fold in folds_to_run:
+        path = output / f"fold{fold}_pred.npz"
+        if path.exists():
+            log(f"fold {fold}: 저장 예측 재사용")
+            continue
+        fit = frame[fold_of != fold].reset_index(drop=True)
+        val = frame[fold_of == fold].reset_index(drop=True)
+        seed = SEED + fold + shift
+        started = time.time()
+        log(f"fold {fold}: 학습 {len(fit):,} / 검증 {len(val):,} seed={seed}")
+        if kind == "student":
+            teachers = (noisy_teachers(fit, fold, log, name, output, spec["teacher_epochs"],
+                                       **spec["aug"])
+                        if spec.get("noisy_teachers") else load_teachers(fold))
+            stereo = ([load_stereo_teacher(fold, spec["stereo_teacher"])]
+                      if spec.get("stereo_teacher") else [])
+            if spec.get("mono_teacher"):
+                teachers.append(load_extra_mono_teacher(fold, spec["mono_teacher"]))
+            model = train_student(teachers, fit, seed, spec["epochs"], log,
+                                  f"{name}-f{fold}", stereo_teachers=stereo,
+                                  mixup_alpha=spec.get("mixup_alpha", 0.0), **spec["aug"])
+            preds = {"class_prob": predict_student(model, val, T.train_audio, "train")}
+        elif kind == "direction":
+            model = train_direction(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
+                                    spec["channels"], **spec["aug"])
+            preds = {"az_prob": engine.predict(model, plain_loader(val, T.train_audio, "train"),
+                                               False)[1]}
+        elif kind == "direction_aux":
+            model = train_direction_aux(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
+                                        spec["channels"], spec["aux_weight"], **spec["aug"])
+            c, a = engine.predict(model, plain_loader(val, T.train_audio, "train"), False)
+            preds = {"class_prob": c, "az_prob": a}
+        elif kind == "v4up":
+            model = train_v4up(fit, seed, spec["epochs"], log, f"{name}-f{fold}", **spec["aug"])
+            c, a = engine.predict(model, plain_loader(val, T.train_audio, "train"), False)
+            preds = {"class_prob": c, "az_prob": a}
+        else:
+            raise ValueError(kind)
+        torch.save(model.state_dict(), output / f"fold{fold}_model.pt")
+        np.savez(path, **preds)
+        log(f"fold {fold}: {engine.format_seconds(time.time() - started)}")
+    log(f"=== {name} 끝 {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+
+
+def run_full(name: str):
+    """전체 12,000개로 다시 학습해 제출용 가중치를 만든다."""
+    spec = EXPERIMENTS[name]
+    output = PROJECT_ROOT / "output" / "improve" / name
+    output.mkdir(parents=True, exist_ok=True)
+    log = make_logger(output / "train.log")
+    path = output / "full_model.pt"
+    if path.exists():
+        log(f"{name}: 전량 모델 재사용")
+        return
+    frame = T.train.reset_index(drop=True)
+    seed = SEED + spec.get("seed_shift", 0)
+    started = time.time()
+    log(f"{name}: 전량 학습 {len(frame):,} seed={seed}")
+    kind = spec["kind"]
+    if kind == "student":
+        if spec.get("noisy_teachers"):
+            teachers = noisy_teachers(frame, None, log, name, output, spec["teacher_epochs"],
+                                      **spec["aug"])
+        else:
+            teachers = [B.MonoTCN(0).to(T.DEVICE) for _ in range(3)]
+            names = ["v5_nohand_B_full_model.pt", "v5_nohand_s2_B_full_model.pt",
+                     "v8_teacher_2017_full_model.pt"]
+            B.configure(use_hand=False)
+            for model, fname in zip(teachers, names):
+                model.load_state_dict(torch.load(BASE_FULL / fname, map_location=T.DEVICE,
+                                                 weights_only=True))
+        stereo = ([load_stereo_teacher(None, spec["stereo_teacher"])]
+                  if spec.get("stereo_teacher") else [])
+        if spec.get("mono_teacher"):
+            teachers.append(load_extra_mono_teacher(None, spec["mono_teacher"]))
+        model = train_student(teachers, frame, seed, spec["epochs"], log, f"{name}-full",
+                              stereo_teachers=stereo,
+                              mixup_alpha=spec.get("mixup_alpha", 0.0), **spec["aug"])
+    elif kind == "direction":
+        model = train_direction(frame, seed, spec["epochs"], log, f"{name}-full",
+                                spec["channels"], **spec["aug"])
+    elif kind == "direction_aux":
+        model = train_direction_aux(frame, seed, spec["epochs"], log, f"{name}-full",
+                                    spec["channels"], spec["aux_weight"], **spec["aug"])
+    elif kind == "v4up":
+        model = train_v4up(frame, seed, spec["epochs"], log, f"{name}-full", **spec["aug"])
+    else:
+        raise ValueError(kind)
+    torch.save(model.state_dict(), path)
+    log(f"{name}: 전량 학습 {engine.format_seconds(time.time() - started)}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("name", choices=sorted(EXPERIMENTS))
+    parser.add_argument("--folds", default="0,1,2,3,4")
+    parser.add_argument("--full", action="store_true", help="5-fold 대신 전량 학습")
+    args = parser.parse_args()
+    if args.full:
+        run_full(args.name)
+    else:
+        run_experiment(args.name, [int(f) for f in args.folds.split(",") if f != ""])
+
+
+if __name__ == "__main__":
+    main()

@@ -49,6 +49,16 @@
 - 재현 명령: `python v9_direction_roll_experiment.py --mode run --direction-budget-mmac 10`
 - 산출물: `output/v9_direction_roll_10mmac/run/report.json`, `oof_fold_results.csv`, fold 모델·예측 5세트.
 
+## 2026-09-16 후속 진행 (c1·c2·c3)
+
+- 이 문서의 우선순위 2~6은 실행하지 않았다. 대신 연산량을 늘리지 않는 결합·디코딩 규칙(c1),
+  클래스 모델 잡음 증강(c2), 방향 모델 학습 길이 2배(c3)로 진행했다.
+- 결과는 `EXPERIMENTS.md`의 "후보 c1·c2·c3" 절에 있다. OOF `0.839782 → 0.859016`,
+  c2의 Kaggle Public은 `0.75356`으로 v9 `0.74748` 대비 `+0.00608`이다.
+- 우선순위 3(방향 예산 안의 소형 2모델 앙상블)은 블록별 한계 기여 측정 결과
+  예산 재배치로 이득을 볼 여지가 없어 보류한다. 상세는 `EXPERIMENTS.md`의
+  "블록별 한계 기여" 표에 있다.
+
 ## 수정된 우선순위
 
 | 순위 | 실험 | 바꾸는 요소 | 검증 방법 | 보수적 기대 효과 | 위험·판정 |

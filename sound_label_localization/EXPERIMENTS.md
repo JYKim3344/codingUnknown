@@ -2,6 +2,40 @@
 
 고정 validation 분할은 train 9,600개 / validation 2,400개다. Local Joint가 모델 선택 지표다.
 
+## SON v9 기준선 이식 — 2026-09-16
+
+- `origin/SON` commit `b3dcedf`의 v9 실행 모듈을 소스 해시와 함께 `v9_reproduction.ipynb`에 내장했다.
+- 격리된 출력 디렉터리에서 smoke, 12,000개 5-fold OOF, 전량학습·5,000개 추론 경로를 모두 실행했다.
+- 깨끗한 재학습 결과는 OOF `0.8398`, 클래스 정확도 `87.06%`, 방향 ±5° `92.74%`, fold 편차 `0.0171`이다.
+- SON 기록 `0.8347 / 86.48% / 92.8%` 대비 joint `+0.0051`, 클래스 `+0.58%p`, 방향 `-0.06%p`다. 성능 저하는 없지만 사전 정확 재현 허용오차를 근소하게 벗어나 완전 동일 재현으로 기록하지 않는다.
+- 차이는 SON 측정의 기존 `quick_*`·이전 OOF 산출물 재사용과 깨끗한 전면 재학습의 차이, CUDA 학습 비결정성으로 해석한다.
+- 세 모델의 추론량은 `98.937428 MMAC`, 파라미터 합은 `497,419`이며 제한을 통과한다.
+- 최종 `submission_v9_reproduced.csv`는 5,000행, 열·ID 순서·중복·결측·허용 label/azimuth 검사를 모두 통과했다. SHA-256은 `7c8c44ecfa7a77b3f7eb80db55f7094e56048eb377170fe9a38fe6c269bc153a`다.
+- 후속 실험의 우선순위와 기대 효과는 `V9_FOLLOWUP_PLAN.md`에 기록했다.
+
+## v9 방향 시간 이동 — 2026-09-16
+
+- 변경은 방향 전용 모델 학습의 시간축 원형 이동 하나뿐이다. V4Up·학생 B·모델 구조·48 epoch·손실·seed·결합 방식은 v9과 동일하게 유지했다.
+- 기존 v9의 5-fold V4Up·학생 B 예측을 재사용하고, `direction_roll`만 fold마다 다시 학습했다.
+
+| 지표 | v9 기준 | direction-roll 교체 | 변화 |
+|---|---:|---:|---:|
+| OOF Joint | 0.839782 | **0.843257** | +0.003474 |
+| 클래스 정확도 | 87.058% | 87.058% | 동일 |
+| 방향 ±5° | 92.742% | **93.725%** | **+0.983%p** |
+| 방향 ±10° | 97.500% | **97.692%** | +0.192%p |
+| 방향 ±20° | 98.833% | 98.850% | +0.017%p |
+
+- fold별 방향 ±5° 변화는 `+1.25 / +1.42 / +0.42 / +0.50 / +1.33%p`로 5/5 fold에서 개선됐다.
+- fold별 joint 변화도 `+0.00344 / +0.00531 / +0.00120 / +0.00139 / +0.00604`로 5/5 fold에서 양수였다.
+- Joint 증가는 측정 노이즈 `0.013`보다 작으므로 joint 자체의 확정 개선으로 보지 않는다. 다만 사전에 정한 방향 승격 기준인 4/5 fold 개선, 전체 ±5° `+0.5%p`, joint 비열등을 모두 통과했다.
+- 추론 구성과 연산량은 모델 교체 전후 동일한 `98.937428 MMAC`다.
+- 전량 12,000개로 direction-roll을 다시 학습해 `output/v9_direction_roll/run/submission_v9_direction_roll.csv`를 만들었다. 5,000행 제출 양식 검사를 모두 통과했다.
+- CSV SHA-256: `668ed1c58b9a6b9ca66d6532cd6be3ebf71868729c57da8d026e1c6cff9fe665`.
+- Kaggle Public 점수는 `0.74753`이다. 기존 v9 `0.74748` 대비 `+0.00005`로 리더보드 흔들림보다 훨씬 작아 사실상 동률이다.
+- 최종 판정은 **성능 유지, Public 개선 근거 없음**이다. 로컬 방향 ±5° 개선은 일관됐지만 Public 점수 상승으로 전달됐다고 볼 수 없다.
+- v9을 기준선으로 계속 유지하며, 다음 실험은 사용자 확인 전까지 진행하지 않는다.
+
 ## 최종 점수
 
 | 모델 | Local Joint | Label 정확도 | Azimuth 정확도* | Leaderboard |
@@ -114,6 +148,7 @@
 - 최종 파일 `submission_final.csv`는 기존 `submission.csv`의 azimuth를 그대로 유지하고 전체 train label 모델의 예측만 적용했다. 5,000행 형식 검사를 통과했고 기존 label 중 1,153개가 변경됐다. 이전 후보 `submission_label_aug_full.csv`와 내용 및 SHA-256이 같다.
 - Kaggle에는 업로드하지 않았다. 모델: `output/label_experiments/noise_mask_full_s17/final_model.pt`.
 - SHA-256: 모델 `4599bbc280954e20b94d64dcfdb35c378c25baa37750542c0a115c09350eb4ff`, CSV `e21734bee1cd5bf54482bf48f1f7b0b1608fc8ebfeeca48f222c85ab1a336ebb`.
+- Kaggle Public 점수는 0.70182로, 동일 azimuth를 사용한 이전 `submission.csv`의 0.67009보다 +0.03173 상승했다. 변경된 항목은 label 예측뿐이므로 이번 제출 간 차이는 label 모델 변경에서 발생했다.
 
 ## 혼동 특징 개선 — 2026-09-14
 
@@ -152,6 +187,18 @@
 - 판정 threshold는 0.5로 고정했고 validation에 맞춘 threshold 탐색은 하지 않았다.
 - 28개 모든 클래스 쌍이 기준 Macro-F1 0.844693보다 낮았다. 가장 작은 하락은 dog_bark↔typing의 -0.004503이었고, 주요 혼동인 engine↔running_water는 -0.012069, footsteps↔knock은 -0.028829였다.
 - 전체 클래스 중앙값을 가르는 descriptor가 CNN의 어려운 경계 사례까지 가르지는 못했다. 따라서 별도 후처리는 적용하지 않는다.
+
+### Spectral descriptor 전체학습 제출 후보
+
+- Validation에서는 기준보다 Macro-F1이 0.000007 낮아 채택하지 않았지만, 별도 leaderboard 비교 요청에 따라 F3 구조를 전체 train 12,000개로 재학습했다.
+- Seed 17, noise+mask 증강을 유지하고 validation 최고 시점에 맞춰 31 epoch를 사전에 고정했다.
+- 모델은 128,278 parameters, label 60.456032 MMAC이며 기존 azimuth와 합산하면 90.891360 MMAC다.
+- `submission_spectral_desc.csv`는 5,000행 형식 검사를 통과했고 azimuth는 기존 제출과 같다. 기존 `submission.csv` 대비 label 1,220개, 현재 최고 `submission_final.csv` 대비 993개가 다르다.
+- 이 차이 건수는 파일 무결성 확인에만 사용했으며 test 예측 분포를 이용한 모델 조정은 하지 않았다. 이후 별도 Kaggle 제출로 Public 점수를 확인했다.
+- Kaggle Public 점수는 0.68385로 현재 최고 `submission_final.csv`의 0.70182보다 -0.01797 낮았다. 최초 `submission.csv`의 0.67009보다는 +0.01376 높지만, noise+mask 단독보다 명확히 낮으므로 폐기한다.
+- 로컬에서는 기준과 -0.000007로 사실상 동률이었지만 Public에서는 하락 폭이 컸다. 현재 고정 validation만으로 작은 특징 차이의 test 일반화를 판별하기 어렵다는 사례로 남긴다.
+- 모델: `output/label_experiments/spectral_desc_full_s17/final_model.pt`.
+- SHA-256: 모델 `95fdf97cfafdc569551215580366d259c6068ae5859be72c27291fb12f40cc25`, CSV `913f4954bd74c3afce78754090a02fba7ebf6ce0b0d761b4325e7e4e7b7a5d10`.
 
 ## 폐기 실험
 

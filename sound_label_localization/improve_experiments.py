@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -183,9 +184,13 @@ class RollDataset(torch.utils.data.Dataset):
         return item
 
 
-def augmented_loader(frame, seed, *, roll=False, **augment):
-    """augment는 WaveAugmentDataset이 그대로 받는다(noise_prob, reverb_prob, eq_prob 등)."""
-    config, _ = engine.resolve_config("v4")
+def augmented_loader(frame, seed, *, roll=False, config_name="v4", **augment):
+    """augment는 WaveAugmentDataset이 그대로 받는다(noise_prob, reverb_prob, eq_prob 등).
+
+    config_name으로 특징 해상도를 바꾼다. 예: "v4+mel96"은 mel 96칸·hop 240으로
+    주파수를 1.5배 세밀하게, 시간을 1.5배 성기게 만든다(격자 크기는 같다).
+    """
+    config, _ = engine.resolve_config(config_name)
     dataset = WaveAugmentDataset(frame, T.train_audio, True, config, **augment)
     if roll:
         dataset = RollDataset(dataset)
@@ -194,8 +199,8 @@ def augmented_loader(frame, seed, *, roll=False, **augment):
     return DataLoader(dataset, shuffle=True, generator=generator, **engine.LOADER_OPTS), generator
 
 
-def plain_loader(frame, audio_dir, split):
-    config, _ = engine.resolve_config("v4")
+def plain_loader(frame, audio_dir, split, config_name="v4"):
+    config, _ = engine.resolve_config(config_name)
     return DataLoader(engine.make_dataset(frame, audio_dir, False, config, split),
                       shuffle=False, **engine.LOADER_OPTS)
 
@@ -217,6 +222,22 @@ def make_logger(path: Path):
         with path.open("a", encoding="utf-8") as handle:
             handle.write(message + "\n")
     return log
+
+
+@contextlib.contextmanager
+def mono_input_shape(shape):
+    """MonoTCN이 모듈 전역 INPUT_SHAPE로 freq_bins를 계산하므로 생성 동안만 바꿔 끼운다."""
+    original = B.INPUT_SHAPE
+    B.INPUT_SHAPE = shape
+    try:
+        yield
+    finally:
+        B.INPUT_SHAPE = original
+
+
+def student_input_shape(config_name: str):
+    _, mels, frames = engine.input_shape_of(engine.resolve_config(config_name)[0])
+    return (1, mels, frames)
 
 
 def load_extra_mono_teacher(fold: int | None, source: str):
@@ -263,11 +284,12 @@ def load_stereo_teacher(fold: int | None, source: str):
 
 def train_student(teachers, fit_frame, seed, epochs, log, label,
                   stereo_teachers=(), mixup_alpha=0.0,
-                  dropout=0.2, weight_decay=1e-4, **aug):
+                  dropout=0.2, weight_decay=1e-4, config_name="v4", **aug):
     """v9 학생 B와 같은 증류 설정. 다른 점은 학습 입력 증강과 선생 구성뿐이다."""
     B.configure(use_hand=False)
     hand = torch.zeros(len(fit_frame), 0, device=T.DEVICE)
     fit_row = {i: n for n, i in enumerate(fit_frame["id"].astype(str))}
+    # 선생은 v9이 학습한 mel64 모델이므로 선생 예측은 항상 mel64 입력으로 뽑는다.
     fit_plain = plain_loader(fit_frame, T.train_audio, "train")
     probs = [B.predict(m, fit_plain, hand, fit_row) for m in teachers]
     probs += [engine.predict(m, fit_plain, False)[0] for m in stereo_teachers]
@@ -278,8 +300,9 @@ def train_student(teachers, fit_frame, seed, epochs, log, label,
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    student = B.MonoTCN(0, dropout=dropout).to(T.DEVICE)
-    loader, generator = augmented_loader(fit_frame, seed, **aug)
+    with mono_input_shape(student_input_shape(config_name)):
+        student = B.MonoTCN(0, dropout=dropout).to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, config_name=config_name, **aug)
     optimizer = torch.optim.AdamW(student.parameters(), lr=1.5e-3, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
     for epoch in range(1, epochs + 1):
@@ -320,21 +343,59 @@ def train_student(teachers, fit_frame, seed, epochs, log, label,
     return student
 
 
-def predict_student(student, frame, audio_dir, split):
+def predict_student(student, frame, audio_dir, split, config_name="v4"):
     hand = torch.zeros(len(frame), 0, device=T.DEVICE)
     row_of = {i: n for n, i in enumerate(frame["id"].astype(str))}
-    return B.predict(student, plain_loader(frame, audio_dir, split), hand, row_of)
+    return B.predict(student, plain_loader(frame, audio_dir, split, config_name), hand, row_of)
 
 
-def train_direction(fit_frame, seed, epochs, log, label, channels, **aug):
+class ToleranceHitLoss(torch.nn.Module):
+    """채점식의 기대 적중을 직접 올리는 손실.
+
+    채점은 `|예측 - 정답| <= δ`(δ∈{5,10,20})만 본다. 디코딩도 `Σ_δ P(|a-정답|<=δ)`를
+    최대화하는 각도를 고른다. 그런데 학습 손실은 가우시안 soft-CE(σ·5 = 6°)여서
+    **학습 목표와 디코딩 목표가 다르다.** 이 손실은 정답 기준 허용오차 안에 있는
+    격자 각도들의 확률 합을 δ별로 키운다.
+
+    soft-CE와 달리 허용오차 안에서는 어느 각도든 동등하게 본다. 정답에 붙이라고
+    강요하지 않고 "δ 안에만 들어와라"를 가르친다.
+    """
+
+    def __init__(self, azimuths, tolerances=(5.0, 10.0, 20.0), weights=None):
+        super().__init__()
+        grid = torch.tensor(azimuths, dtype=torch.float32)
+        # masks[t, 정답 인덱스, 격자 인덱스] = 허용오차 안이면 1
+        masks = torch.stack([(grid[:, None] - grid[None, :]).abs() <= tol
+                             for tol in tolerances]).float()
+        self.register_buffer("masks", masks)
+        self.weights = weights or [1.0 / len(tolerances)] * len(tolerances)
+
+    def forward(self, logits, targets):
+        probability = torch.softmax(logits, dim=-1)
+        loss = 0.0
+        for weight, mask in zip(self.weights, self.masks):
+            inside = (probability * mask[targets]).sum(-1).clamp_min(1e-8)
+            loss = loss + weight * -torch.log(inside).mean()
+        return loss
+
+
+def train_direction(fit_frame, seed, epochs, log, label, channels,
+                    config_name="v4", azimuth_loss="soft", **aug):
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
     model = engine.SpatialCNN(5, channels, 1, None).to(T.DEVICE)
-    loader, generator = augmented_loader(fit_frame, seed, **aug)
+    loader, generator = augmented_loader(fit_frame, seed, config_name=config_name, **aug)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
-    loss_fn = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
+    if azimuth_loss == "tolerance":
+        loss_fn = ToleranceHitLoss(T.AZIMUTHS).to(T.DEVICE)
+    elif azimuth_loss == "mixed":
+        soft = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
+        hit = ToleranceHitLoss(T.AZIMUTHS).to(T.DEVICE)
+        loss_fn = lambda logit, target: 0.5 * soft(logit, target) + 0.5 * hit(logit, target)
+    else:
+        loss_fn = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
     for epoch in range(1, epochs + 1):
         generator.manual_seed(seed * 1000 + epoch)
         model.train()
@@ -493,6 +554,11 @@ EXPERIMENTS = {
                               aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_noise_wd3": dict(kind="student", epochs=48, weight_decay=1e-3,
                               aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    # 2순위: 클래스 모델 해상도. 선생은 mel64 그대로 두고 학생 입력만 바꾼다.
+    "student_mel128": dict(kind="student", epochs=48, config_name="v4+mel128",
+                           aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_mel96": dict(kind="student", epochs=48, config_name="v4+mel96",
+                          aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_noise_eq": dict(kind="student", epochs=48,
                              aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0),
                                       eq_prob=0.5, eq_depth_db=4.0)),
@@ -520,6 +586,18 @@ EXPERIMENTS = {
     "direction_roll_noise": dict(kind="direction", epochs=96, channels=SLIM95,
                                  aug=dict(roll=True, noise_prob=0.5,
                                           snr_range=(10.0, 30.0))),
+    # 격자 크기를 유지한 채 주파수/시간 해상도만 바꾼다. 연산량은 거의 그대로다.
+    # 오차가 몰린 외곽 각도(+-55/65/80, 격자 간격 10~15도)는 ITD가 포화하는 측면
+    # 방향이라 스펙트럼 단서로 갈라야 한다. 64 mel로는 노치 분해가 어렵다는 가설.
+    "direction_mel96": dict(kind="direction", epochs=96, channels=SLIM95,
+                            config_name="v4+mel96", aug=dict(roll=True)),
+    "direction_mel128": dict(kind="direction", epochs=96, channels=SLIM95,
+                             config_name="v4+mel128", aug=dict(roll=True)),
+    # 학습 목표를 디코딩 목표와 맞춘다. 순수 tolerance 손실과 soft-CE 절반씩 섞은 것.
+    "direction_hit": dict(kind="direction", epochs=96, channels=SLIM95,
+                          azimuth_loss="tolerance", aug=dict(roll=True)),
+    "direction_hitmix": dict(kind="direction", epochs=96, channels=SLIM95,
+                             azimuth_loss="mixed", aug=dict(roll=True)),
     "direction_roll_144ep": dict(kind="direction", epochs=144, channels=SLIM95,
                                  aug=dict(roll=True)),
     "direction_roll_96ep": dict(kind="direction", epochs=96, channels=SLIM95,
@@ -568,13 +646,18 @@ def run_experiment(name: str, folds_to_run):
                                   f"{name}-f{fold}", stereo_teachers=stereo,
                                   mixup_alpha=spec.get("mixup_alpha", 0.0),
                                   dropout=spec.get("dropout", 0.2),
-                                  weight_decay=spec.get("weight_decay", 1e-4), **spec["aug"])
-            preds = {"class_prob": predict_student(model, val, T.train_audio, "train")}
+                                  weight_decay=spec.get("weight_decay", 1e-4),
+                                  config_name=spec.get("config_name", "v4"), **spec["aug"])
+            preds = {"class_prob": predict_student(model, val, T.train_audio, "train",
+                                                   spec.get("config_name", "v4"))}
         elif kind == "direction":
+            cfg = spec.get("config_name", "v4")
             model = train_direction(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
-                                    spec["channels"], **spec["aug"])
-            preds = {"az_prob": engine.predict(model, plain_loader(val, T.train_audio, "train"),
-                                               False)[1]}
+                                    spec["channels"], config_name=cfg,
+                                    azimuth_loss=spec.get("azimuth_loss", "soft"),
+                                    **spec["aug"])
+            preds = {"az_prob": engine.predict(
+                model, plain_loader(val, T.train_audio, "train", cfg), False)[1]}
         elif kind == "direction_aux":
             model = train_direction_aux(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
                                         spec["channels"], spec["aux_weight"], **spec["aug"])
@@ -627,10 +710,13 @@ def run_full(name: str):
                               stereo_teachers=stereo,
                               mixup_alpha=spec.get("mixup_alpha", 0.0),
                               dropout=spec.get("dropout", 0.2),
-                              weight_decay=spec.get("weight_decay", 1e-4), **spec["aug"])
+                              weight_decay=spec.get("weight_decay", 1e-4),
+                              config_name=spec.get("config_name", "v4"), **spec["aug"])
     elif kind == "direction":
         model = train_direction(frame, seed, spec["epochs"], log, f"{name}-full",
-                                spec["channels"], **spec["aug"])
+                                spec["channels"], config_name=spec.get("config_name", "v4"),
+                                azimuth_loss=spec.get("azimuth_loss", "soft"),
+                                **spec["aug"])
     elif kind == "direction_aux":
         model = train_direction_aux(frame, seed, spec["epochs"], log, f"{name}-full",
                                     spec["channels"], spec["aux_weight"], **spec["aug"])

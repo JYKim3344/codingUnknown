@@ -61,6 +61,8 @@ BOOTSTRAP = """
     import fusion
     import candidates
 
+    MMAC_PARTS = dict(candidates.MMAC)
+
     NAMES = fusion.class_names(PROJECT_ROOT / "data")
     print("project:", PROJECT_ROOT)
     print("mode:", RUN_MODE, "  (oof=검증만, full=test 추론과 제출 CSV까지)")
@@ -80,10 +82,11 @@ DECODE_EXPLAIN = """
 
 MMAC_CELL = """
     # 추론 경로는 세 모델의 1회 순전파뿐이다. 결합·디코딩은 순전파를 늘리지 않는다.
-    for name, value in candidates.MMAC.items():
-        print(f"  {name:<10}{value:>12.6f} MMAC")
-    print(f"  {'합계':<10}{candidates.total_mmac():>12.6f} MMAC  (제한 {candidates.MMAC_LIMIT})")
-    assert candidates.total_mmac() < candidates.MMAC_LIMIT
+    for name, value in MMAC_PARTS.items():
+        print(f"  {name:<22}{value:>12.6f} MMAC")
+    total = sum(MMAC_PARTS.values())
+    print(f"  {'합계':<22}{total:>12.6f} MMAC  (제한 {candidates.MMAC_LIMIT})")
+    assert total < candidates.MMAC_LIMIT
 """
 
 
@@ -173,7 +176,7 @@ def submission_cells(name: str, student: str, direction: str, up: str = "v9") ->
                     "class_rule": CLASS_RULE,
                     "decode": DECODE,
                     "direction_class_weight": float(DIR_CLASS_WEIGHT),
-                    "mmac": {{**candidates.MMAC, "total": candidates.total_mmac()}},
+                    "mmac": {{**MMAC_PARTS, "total": sum(MMAC_PARTS.values())}},
                     "oof": {{"baseline_v9": BASELINE, "crossfit": CROSSFIT, "fixed": FIXED}},
                     "submission": {{"sha256": DIGEST, "checks": CHECKS}},
                 }}
@@ -203,10 +206,11 @@ PREREQ_MD = """
 
 
 def build(name: str, intro: str, student: str, direction: str, outro: str,
-          extra_prereq: str = "", up: str = "v9") -> None:
+          extra_prereq: str = "", up: str = "v9", mmac_parts: dict | None = None) -> None:
     cells = [
         markdown(intro.strip() + "\n" + extra_prereq + PREREQ_MD),
-        code(BOOTSTRAP),
+        code(BOOTSTRAP + ("" if mmac_parts is None else
+             f"\n    MMAC_PARTS = {mmac_parts!r}\n")),
         markdown("## 추론 연산량\n\n모델 구조가 바뀌지 않으므로 v9과 같아야 한다."),
         code(MMAC_CELL),
         markdown("## 디코딩 규칙이 왜 달라지는가"),
@@ -528,6 +532,91 @@ c3의 전제에 더해 `python improve_experiments.py v4up_noise`와 `--full`이
 먼저 끝나 있어야 한다.
 """
 
+C7_INTRO = """
+# c7 — 입력 해상도 교체와 V4Up 대체
+
+c4~c6이 전부 Public에서 제자리였고, 그 차이들이 **표본 잡음 범위 안**이라는 것을 확인한 뒤
+축을 바꿨다. 증강·학습설정 대신 **입력 표현과 모델 구성**을 손봤다.
+
+기준은 c3(Public `0.75579`, 교차적합 OOF `0.859016`)이다. 세 가지가 바뀐다.
+
+| 단계 | 바꾼 것 | 교차적합 OOF | Δ | fold 개선 |
+|---|---|---:|---:|---:|
+| c3 | 기준 | 0.859016 | — | — |
+| ① | 방향 모델 `64×201 → 128×101` | 0.861880 | +0.002864 | 5/5 |
+| ② | 학생 B `64×201 → 128×101` | 0.864282 | +0.002402 | 4/5 |
+| ③ | **V4Up → StereoTCN 교체** | **0.872640** | **+0.008358** | **5/5** |
+
+**v9 대비 `+0.032858`.** 로컬 σ `0.0016` 기준 약 8.5σ, Private σ `0.0029` 기준 4.7σ다.
+
+## ①② 입력 해상도
+
+격자 크기를 유지한 채 주파수/시간 해상도만 교환한다(`64 mel × 201 프레임` →
+`128 mel × 101 프레임`, 둘 다 약 12,900칸). 연산량은 거의 그대로다.
+
+근거는 오차 분포다. 외곽 6개 각도(`±55/65/80`, 격자 간격 10~15°)의 ±5°가 `87.53%`로
+중앙 19개 `96.69%`보다 훨씬 낮았다. ITD가 포화하는 측면 방향이라 스펙트럼 단서로
+갈라야 하는데 64 mel로는 분해가 어렵다는 가설이었고, **맞았다**.
+
+| 방향 모델 입력 | ±5° 전체 | 외곽 6개 | 중앙 19개 | MAE |
+|---|---:|---:|---:|---:|
+| 64×201 | 94.49% | 87.53% | 96.69% | 2.395° |
+| **128×101** | **95.10%** | **88.75%** | **97.11%** | **2.295°** |
+
+`win_length`가 400 샘플(25 ms)이라 실제 주파수 분해능이 약 40 Hz이고 128 mel의 최저
+대역폭이 이미 31 Hz다. **mel128이 현재 창 길이의 한계**다.
+
+## ③ V4Up → StereoTCN
+
+V4Up은 `36.9352 MMAC`로 예산의 37%를 쓰면서 한계 기여가 가장 낮았다. 기여를 쪼개면
+클래스 머리 `+0.013091`, 방향 머리 `+0.002687`이다. **클래스 머리가 다중작업의 부산물이라
+단독 정확도가 `82.342%`에 그친 것**이 문제였다.
+
+StereoTCN은 학생 B(MonoTCN)와 같은 구조에 입력만 5채널 spatial feature를 받는
+**클래스 전용** 모델이다. 증류 설정도 학생 B와 같다(선생 3개는 mel64 MonoTCN 그대로).
+
+| | V4Up 클래스 머리 | **StereoTCN** |
+|---|---:|---:|
+| 단독 클래스 정확도 | 82.342% | **87.882%** |
+| 연산량 | 36.9352 | 36.9328 |
+
+**단독 성능이 `+5.5%p`다.** 같은 연산량으로 클래스만 배우게 한 효과다.
+결합 클래스 정확도는 `88.333% → 89.558%`가 된다.
+
+대가는 V4Up의 방향 머리를 잃는 것이다(±5° `95.63% → 95.10%`, `-0.53%p`).
+클래스 이득이 훨씬 크다. **방위각은 이제 방향 전용 모델 하나로만 정한다.**
+
+## c4 실패에서 얻은 기준을 통과한다
+
+c4는 단독 성능이 `+0.375%p`뿐인데 V4Up과 덜 겹친 덕에 로컬 5/5가 올랐고
+Public에서 `-0.00319`로 뒤집혔다. 그 뒤 **"단독 성능 개선이 동반될 때만 승격"**으로
+기준을 바꿨다. c7의 세 단계는 모두 단독 성능이 함께 올랐다.
+
+- 방향 모델 단독 ±5° `94.49% → 95.10%`
+- 학생 B 단독 정확도 `86.817% → 87.075%`
+- V4Up 클래스 머리 `82.342%` → StereoTCN `87.882%`
+
+재현: `python improve_experiments.py direction_mel128`, `student_mel128`,
+`stereo_mel64` (각각 5-fold와 `--full`).
+"""
+
+C7_OUTRO = """
+## 정리
+
+- 추론 경로는 여전히 세 모델 1회 순전파이고 총 `98.564500 MMAC`다.
+- 방위각 결합 가중치가 사라졌다. V4Up이 방향을 내지 않으므로 튜닝할 자유 파라미터가
+  하나 줄었다. 클래스 결합 가중치만 교차적합으로 고른다.
+- Public 1회 제출의 σ는 약 `0.006`이므로 이 제출 하나로 개선을 확정하지 못한다.
+  로컬 `+0.0136`은 Private σ `0.0029` 기준 4.7σ라 **Private에서는 구분될 크기**다.
+"""
+
+C7_PREREQ = """
+## 추가 전제
+
+`python improve_experiments.py direction_mel128`, `student_mel128`, `stereo_mel64`를
+각각 5-fold와 `--full`로 실행해 둬야 한다.
+"""
+
 if __name__ == "__main__":
     build("c1", C1_INTRO, "v9", "roll", C1_OUTRO)
     build("c2", C2_INTRO, "student_noise", "roll", C2_OUTRO, C2_PREREQ)
@@ -536,3 +625,8 @@ if __name__ == "__main__":
     build("c5", C5_INTRO, "student_noise_reverb", "direction_roll_noise", C5_OUTRO, C5_PREREQ)
     build("c6", C6_INTRO, "student_noise", "direction_roll_96ep", C6_OUTRO, C6_PREREQ,
           up="v4up_noise")
+    build("c7", C7_INTRO, "student_mel128", "direction_mel128", C7_OUTRO, C7_PREREQ,
+          up="stereo_mel64", mmac_parts={
+              "StereoTCN mel64 (클래스)": 36.9328,
+              "MonoTCN 학생 mel128 (클래스)": 32.4160,
+              "방향 전용 mel128": 29.2157})

@@ -167,6 +167,45 @@ class WaveAugmentDataset(engine.AudioDataset):
         return item
 
 
+class StereoTCN(torch.nn.Module):
+    """MonoTCN 구조 그대로, 입력만 5채널 spatial feature. 클래스 전용.
+
+    V4Up 교체 후보다. V4Up의 클래스 머리는 다중작업의 부산물이라 단독 `82.342%`에
+    그쳤다. 처음부터 클래스만 배우면서 스테레오 시야는 유지하는 것이 목표다.
+    """
+
+    def __init__(self, input_shape, channels=None, width=96, dilations=(1, 2, 4),
+                 dropout=0.2):
+        super().__init__()
+        channels = channels or T.DEFAULT_CHANNELS
+        strides = tuple(T.DEFAULT_STRIDES[:6]) + ((2, 1), (1, 1))
+        self.stem = T.ConvNormActivation(input_shape[0], channels[0], 3, (2, 2))
+        self.blocks = torch.nn.Sequential(*[
+            T.DepthwiseSeparableBlock(i, o, st)
+            for i, o, st in zip(channels[:-1], channels[1:], strides)])
+        with torch.no_grad():
+            freq_bins = self.blocks(self.stem(torch.zeros(1, *input_shape))).shape[2]
+        self.squeeze = torch.nn.Sequential(
+            torch.nn.Conv2d(channels[-1], width, (freq_bins, 1), bias=False),
+            torch.nn.BatchNorm2d(width), torch.nn.SiLU())
+        self.temporal = torch.nn.ModuleList([
+            torch.nn.Sequential(
+                torch.nn.Conv2d(width, width, (1, 3), padding=(0, d), dilation=(1, d),
+                                bias=False),
+                torch.nn.BatchNorm2d(width), torch.nn.SiLU())
+            for d in dilations])
+        self.attention = torch.nn.Conv2d(width, 1, 1)
+        self.dropout = torch.nn.Dropout(dropout)
+        self.classify = torch.nn.Linear(width, len(T.SOUND_CLASSES))
+
+    def forward(self, x):
+        h = self.squeeze(self.blocks(self.stem(x)))
+        for layer in self.temporal:
+            h = h + layer(h)
+        pooled = (h * torch.softmax(self.attention(h), dim=-1)).sum(-1).flatten(1)
+        return self.classify(self.dropout(pooled))
+
+
 class RollDataset(torch.utils.data.Dataset):
     """v9 direction-roll과 같은 시간축 원형 이동."""
 
@@ -465,6 +504,73 @@ def noisy_teachers(fit_frame, fold, log, name, output, epochs, **aug):
     return teachers
 
 
+def train_stereo_student(teachers, fit_frame, seed, epochs, log, label,
+                         config_name="v4", distill=True, dropout=0.2, **aug):
+    """StereoTCN을 학습한다. V4Up 자리를 대신할 클래스 전용 모델이다.
+
+    distill=True면 학생 B와 같은 증류 설정을 쓴다. 선생은 mel64 MonoTCN이므로
+    선생 예측은 항상 mel64 입력으로 뽑고, 학생만 지정 해상도의 5채널 입력을 본다.
+    distill=False면 V4Up처럼 정답만 보고 배운다(증류 학생과의 다양성을 위해).
+    """
+    _, mels, frames = engine.input_shape_of(engine.resolve_config(config_name)[0])
+    teacher_t = None
+    fit_row = {i: n for n, i in enumerate(fit_frame["id"].astype(str))}
+    if distill:
+        B.configure(use_hand=False)
+        hand = torch.zeros(len(fit_frame), 0, device=T.DEVICE)
+        fit_plain = plain_loader(fit_frame, T.train_audio, "train")
+        teacher_t = torch.from_numpy(
+            np.mean([B.predict(m, fit_plain, hand, fit_row) for m in teachers], axis=0)
+        ).float().to(T.DEVICE)
+        log(f"  선생 {len(teachers)}개 평균 (mel64 입력)")
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    model = StereoTCN((5, mels, frames), dropout=dropout).to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, config_name=config_name, **aug)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    for epoch in range(1, epochs + 1):
+        generator.manual_seed(seed * 1000 + epoch)
+        model.train()
+        total, count = 0.0, 0
+        for batch in loader:
+            features = batch["features"].to(T.DEVICE, non_blocking=True)
+            target = batch["class_idx"].to(T.DEVICE, non_blocking=True)
+            logits = model(features)
+            if teacher_t is None:
+                loss = F.cross_entropy(logits, target)
+            else:
+                rows = torch.as_tensor([fit_row[str(i)] for i in batch["id"]], device=T.DEVICE)
+                soft = F.softmax(torch.log(teacher_t[rows] + 1e-8) / Q.DISTILL_T, dim=-1)
+                kd = F.kl_div(F.log_softmax(logits / Q.DISTILL_T, dim=-1), soft,
+                              reduction="batchmean") * Q.DISTILL_T ** 2
+                loss = (1 - Q.DISTILL_WEIGHT) * F.cross_entropy(logits, target) \
+                    + Q.DISTILL_WEIGHT * kd
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            total += float(loss.detach()) * len(features)
+            count += len(features)
+        scheduler.step()
+        if epoch % 8 == 0 or epoch == epochs:
+            log(f"  [{label}] epoch {epoch:02d}/{epochs} loss={total / count:.4f}")
+    return model
+
+
+def predict_stereo_student(model, frame, audio_dir, split, config_name="v4"):
+    model.eval()
+    from torch.utils.data import DataLoader as _DL
+    loader = plain_loader(frame, audio_dir, split, config_name)
+    out = []
+    with torch.inference_mode():
+        for batch in loader:
+            out.append(torch.softmax(model(batch["features"].to(T.DEVICE)), -1).cpu().numpy())
+    return np.concatenate(out)
+
+
 def train_direction_aux(fit_frame, seed, epochs, log, label, channels, aux_weight, **aug):
     """방향 전용 모델에 작은 가중치의 클래스 손실을 더해 sound_head도 학습시킨다.
 
@@ -555,6 +661,13 @@ EXPERIMENTS = {
     "student_noise_wd3": dict(kind="student", epochs=48, weight_decay=1e-3,
                               aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     # 2순위: 클래스 모델 해상도. 선생은 mel64 그대로 두고 학생 입력만 바꾼다.
+    # 3순위: V4Up 교체. 학생이 mel128 모노이므로 교체 모델은 mel64 스테레오로 둔다
+    # (입력 채널·해상도 두 축에서 모두 달라진다).
+    "stereo_mel64": dict(kind="stereo_student", epochs=48, config_name="v4",
+                         aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "stereo_mel64_plain": dict(kind="stereo_student", epochs=48, config_name="v4",
+                               distill=False,
+                               aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_mel128": dict(kind="student", epochs=48, config_name="v4+mel128",
                            aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_mel96": dict(kind="student", epochs=48, config_name="v4+mel96",
@@ -658,6 +771,14 @@ def run_experiment(name: str, folds_to_run):
                                     **spec["aug"])
             preds = {"az_prob": engine.predict(
                 model, plain_loader(val, T.train_audio, "train", cfg), False)[1]}
+        elif kind == "stereo_student":
+            teachers = load_teachers(fold) if spec.get("distill", True) else []
+            cfg = spec.get("config_name", "v4")
+            model = train_stereo_student(teachers, fit, seed, spec["epochs"], log,
+                                         f"{name}-f{fold}", config_name=cfg,
+                                         distill=spec.get("distill", True), **spec["aug"])
+            preds = {"class_prob": predict_stereo_student(model, val, T.train_audio,
+                                                          "train", cfg)}
         elif kind == "direction_aux":
             model = train_direction_aux(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
                                         spec["channels"], spec["aux_weight"], **spec["aug"])
@@ -717,6 +838,19 @@ def run_full(name: str):
                                 spec["channels"], config_name=spec.get("config_name", "v4"),
                                 azimuth_loss=spec.get("azimuth_loss", "soft"),
                                 **spec["aug"])
+    elif kind == "stereo_student":
+        teachers = []
+        if spec.get("distill", True):
+            teachers = [B.MonoTCN(0).to(T.DEVICE) for _ in range(3)]
+            names = ["v5_nohand_B_full_model.pt", "v5_nohand_s2_B_full_model.pt",
+                     "v8_teacher_2017_full_model.pt"]
+            B.configure(use_hand=False)
+            for model_, fname in zip(teachers, names):
+                model_.load_state_dict(torch.load(BASE_FULL / fname, map_location=T.DEVICE,
+                                                  weights_only=True))
+        model = train_stereo_student(teachers, frame, seed, spec["epochs"], log,
+                                     f"{name}-full", config_name=spec.get("config_name", "v4"),
+                                     distill=spec.get("distill", True), **spec["aug"])
     elif kind == "direction_aux":
         model = train_direction_aux(frame, seed, spec["epochs"], log, f"{name}-full",
                                     spec["channels"], spec["aux_weight"], **spec["aug"])

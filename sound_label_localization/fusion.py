@@ -82,6 +82,10 @@ def fuse(part: dict, azimuth_weight: float, class_weight: float,
     """
     mixer = geometric_blend if class_rule == "geometric" else blend
     class_prob = mixer(part["up_c"], part["student"], class_weight)
+    if part.get("class_only_partner"):
+        # V4Up 자리를 클래스 전용 모델이 대신하면 방위각 출력이 없다.
+        # 이때 방위각은 방향 전용 모델 하나로만 정한다(azimuth_weight는 쓰이지 않는다).
+        return class_prob, decode_azimuth(part["dir_a"], decode)
     if direction_class_weight > 0.0:
         if "dir_c" not in part:
             raise KeyError("방향 모델의 보조 클래스 예측(dir_c)이 없다.")

@@ -28,6 +28,13 @@ SOURCES = {
 }
 
 MMAC = {"v4up": 36.9352, "student": 33.209536, "direction": 28.792692}
+# 해상도·구조를 바꾼 구성원의 실측 연산량
+MMAC_VARIANTS = {"stereo_mel64": 36.9328, "student_mel128": 32.4160,
+                 "direction_mel128": 29.2157}
+# 구성원별 특징 설정
+UP_CONFIG = {"stereo_mel64": "v4"}
+STUDENT_CONFIG = {"student_mel128": "v4+mel128", "student_mel96": "v4+mel96"}
+DIRECTION_CONFIG = {"direction_mel128": "v4+mel128", "direction_mel96": "v4+mel96"}
 MMAC_LIMIT = 100.0
 
 
@@ -91,6 +98,7 @@ def _direction_oof(source: str, fold: int) -> np.ndarray:
 
 
 def _up_oof(source: str, fold: int):
+    """V4Up 자리의 예측. 클래스 전용 교체 모델이면 방위각은 None이다."""
     if source == "v9":
         baseline = np.load(BASE_OOF / f"oof_v89_fold{fold}_pred.npz")
         return baseline["up_c"], baseline["up_a"]
@@ -98,7 +106,8 @@ def _up_oof(source: str, fold: int):
     if not path.exists():
         raise FileNotFoundError(f"{path}가 없습니다. improve_experiments.py {source} 를 먼저 실행하세요.")
     stored = np.load(path)
-    return stored["class_prob"], stored["az_prob"]
+    azimuth = stored["az_prob"] if "az_prob" in stored.files else None
+    return stored["class_prob"], azimuth
 
 
 def load_oof_parts(student: str = "v9", direction: str = "v9", up: str = "v9",
@@ -114,7 +123,8 @@ def load_oof_parts(student: str = "v9", direction: str = "v9", up: str = "v9",
         parts.append({
             "fold": fold,
             "up_c": up_class,
-            "up_a": up_azimuth,
+            "up_a": up_azimuth if up_azimuth is not None else np.zeros_like(up_class[:, :1]),
+            "class_only_partner": up_azimuth is None,
             "student": _student_oof(student, fold),
             "dir_a": _direction_oof(direction, fold),
             **({"dir_c": _direction_class_oof(direction, fold)}
@@ -146,37 +156,74 @@ def _full_weights(student: str, direction: str, up: str = "v9"):
 
 
 def test_predictions(student: str = "v9", direction: str = "v9", up: str = "v9"):
-    """전량 학습 가중치 3개로 test 5,000개를 추론한다. 학습·튜닝에는 쓰지 않는다."""
+    """전량 학습 가중치 3개로 test 5,000개를 추론한다. 학습·튜닝에는 쓰지 않는다.
+
+    세 모델이 서로 다른 입력 해상도를 쓸 수 있으므로 모델마다 로더를 따로 만든다.
+    """
     import torch
     from torch.utils.data import DataLoader
 
+    import improve_experiments as improve
+
     engine, T, B, Q = runtime()
     up_path, student_path, direction_path = _full_weights(student, direction, up)
-    slim = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
+    test = T.test_run.reset_index(drop=True)
+    ids = test["id"].astype(str).tolist()
+    row_of = {value: index for index, value in enumerate(ids)}
 
-    up = Q.V4Up().to(T.DEVICE)
-    up.load_state_dict(torch.load(up_path, map_location=T.DEVICE, weights_only=True))
-    student_model = B.MonoTCN(0).to(T.DEVICE)
+    def loader_for(config_name):
+        config, _ = engine.resolve_config(config_name)
+        return DataLoader(engine.make_dataset(test, T.test_audio, False, config, "test"),
+                          shuffle=False, **engine.LOADER_OPTS), config
+
+    def shape_for(config_name, channels):
+        _, mels, frames = engine.input_shape_of(engine.resolve_config(config_name)[0])
+        return (channels, mels, frames)
+
+    # --- V4Up 자리: 다중작업 V4Up 또는 클래스 전용 교체 모델 ---
+    up_config = UP_CONFIG.get(up, "v4")
+    up_loader, _ = loader_for(up_config)
+    class_only = up.startswith("stereo")
+    if class_only:
+        up_model = improve.StereoTCN(shape_for(up_config, 5)).to(T.DEVICE)
+    else:
+        up_model = Q.V4Up().to(T.DEVICE)
+    up_model.load_state_dict(torch.load(up_path, map_location=T.DEVICE, weights_only=True))
+    if class_only:
+        up_model.eval()
+        chunks = []
+        with torch.inference_mode():
+            for batch in up_loader:
+                chunks.append(torch.softmax(
+                    up_model(batch["features"].to(T.DEVICE)), -1).cpu().numpy())
+        up_class = np.concatenate(chunks)
+        up_azimuth = np.zeros((len(up_class), 1), dtype=np.float32)
+    else:
+        up_class, up_azimuth = engine.predict(up_model, up_loader, False)
+
+    # --- 학생 B ---
+    student_config = STUDENT_CONFIG.get(student, "v4")
+    student_loader, _ = loader_for(student_config)
+    with improve.mono_input_shape(shape_for(student_config, 1)):
+        student_model = B.MonoTCN(0).to(T.DEVICE)
     student_model.load_state_dict(
         torch.load(student_path, map_location=T.DEVICE, weights_only=True))
+    hand = torch.zeros(len(ids), 0, device=T.DEVICE)
+    student_class = B.predict(student_model, student_loader, hand, row_of)
+
+    # --- 방향 전용 ---
+    direction_config = DIRECTION_CONFIG.get(direction, "v4")
+    direction_loader, _ = loader_for(direction_config)
+    slim = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
     direction_model = engine.SpatialCNN(5, slim, 1, None).to(T.DEVICE)
     direction_model.load_state_dict(
         torch.load(direction_path, map_location=T.DEVICE, weights_only=True))
+    direction_class, direction_azimuth = engine.predict(direction_model, direction_loader, False)
 
-    test = T.test_run.reset_index(drop=True)
-    config, _ = engine.resolve_config("v4")
-    loader = DataLoader(engine.make_dataset(test, T.test_audio, False, config, "test"),
-                        shuffle=False, **engine.LOADER_OPTS)
-    ids = test["id"].astype(str).tolist()
-    row_of = {value: index for index, value in enumerate(ids)}
-    hand = torch.zeros(len(ids), 0, device=T.DEVICE)
-
-    up_class, up_azimuth = engine.predict(up, loader, False)
-    student_class = B.predict(student_model, loader, hand, row_of)
-    direction_class, direction_azimuth = engine.predict(direction_model, loader, False)
     result = {"ids": ids, "up_c": up_class, "up_a": up_azimuth,
+              "class_only_partner": class_only,
               "student": student_class, "dir_a": direction_azimuth}
-    if direction not in ("v9", "roll"):
+    if direction.startswith("direction_aux"):
         # 보조 클래스 머리를 함께 학습한 방향 모델만 세 번째 클래스 구성원이 된다.
         result["dir_c"] = direction_class
     return result

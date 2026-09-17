@@ -68,6 +68,46 @@ def colored_stereo_noise(wave: torch.Tensor, snr_min: float, snr_max: float) -> 
     return (wave + scale * noise).clamp(-1.0, 1.0)
 
 
+def synthetic_rir(sample_rate: int, rt60: float, drr_db: float) -> torch.Tensor:
+    """지수 감쇠 잡음으로 만든 합성 room impulse response.
+
+    외부 RIR 파일은 규정상 쓸 수 없으므로 수식으로만 만든다. 색 잡음 증강과 같은 성격이다.
+    index 0의 직접음은 1.0으로 고정하고, 잔향 꼬리는 에너지를 1로 맞춘 뒤
+    `drr_db`만큼 낮춘다. 그래서 direct-to-reverberant ratio가 정확히 `drr_db`가 된다.
+    """
+    length = max(2, min(int(rt60 * sample_rate), sample_rate))
+    times = torch.arange(length, dtype=torch.float32) / sample_rate
+    tail = torch.randn(length) * torch.exp(-6.907755 * times / rt60)   # rt60에서 -60 dB
+    tail[0] = 0.0
+    tail = tail / tail.square().sum().sqrt().clamp_min(1e-8)
+    rir = torch.zeros(length)
+    rir[0] = 1.0
+    return rir + tail * (10.0 ** (-drr_db / 20.0))
+
+
+def apply_reverb(wave: torch.Tensor, rt60_range, drr_range) -> torch.Tensor:
+    """좌우에 같은 합성 RIR을 겹친다. FFT 합성곱을 쓰고 원래 길이로 자른다.
+
+    출력 RMS를 입력 RMS에 맞춰 음량 변화가 학습 신호가 되지 않게 한다.
+
+    주의: 좌우에 같은 필터를 걸어도 **IPD 채널은 보존되지 않는다.** 이론상 R = g*L(LTI)이면
+    R' = g*L'이라 전달함수가 유지되지만, 실제 특징은 400 샘플 분석창의 단시간 STFT라서
+    그보다 훨씬 긴 잔향 꼬리(rt60 0.4 s = 6,400 샘플)가 프레임 경계를 넘나든다.
+    실측 잔차(고에너지 구간 rms, 값 범위 [-1, 1]):
+      ILD `0.06~0.11`, cos(IPD) `0.26~0.43`, sin(IPD) `0.26~0.44`.
+    따라서 이 증강은 **모노 로그멜만 쓰는 클래스 모델 전용**이다. 방향 전용 모델이나
+    V4Up에 그대로 쓰면 위상 단서를 망가뜨린다. 쓰려면 따로 검증해야 한다.
+    """
+    rir = synthetic_rir(16000, random.uniform(*rt60_range), random.uniform(*drr_range))
+    samples = wave.shape[-1]
+    size = 1 << (samples + rir.shape[-1] - 1).bit_length()
+    wet = torch.fft.irfft(torch.fft.rfft(wave, size) * torch.fft.rfft(rir, size),
+                          size)[..., :samples]
+    dry_rms = wave.square().mean().sqrt().clamp_min(1e-8)
+    wet_rms = wet.square().mean().sqrt().clamp_min(1e-8)
+    return (wet * (dry_rms / wet_rms)).clamp(-1.0, 1.0)
+
+
 def common_eq_curve(n_mels: int, depth_db: float) -> torch.Tensor:
     """멜 축 위의 매끄러운 임의 이득 곡선. 좌우에 똑같이 더하므로 ILD·IPD는 그대로다."""
     knots = torch.randn(5) * depth_db
@@ -80,12 +120,16 @@ class WaveAugmentDataset(engine.AudioDataset):
     """v9의 AudioDataset과 같되 파형 단계 잡음과 좌우 공통 EQ를 선택적으로 넣는다."""
 
     def __init__(self, *args, noise_prob=0.0, snr_range=(10.0, 30.0),
-                 eq_prob=0.0, eq_depth_db=4.0, **kwargs):
+                 eq_prob=0.0, eq_depth_db=4.0,
+                 reverb_prob=0.0, rt60_range=(0.15, 0.6), drr_range=(0.0, 15.0), **kwargs):
         super().__init__(*args, **kwargs)
         self.noise_prob = float(noise_prob)
         self.snr_range = snr_range
         self.eq_prob = float(eq_prob)
         self.eq_depth_db = float(eq_depth_db)
+        self.reverb_prob = float(reverb_prob)
+        self.rt60_range = rt60_range
+        self.drr_range = drr_range
 
     def __getitem__(self, index):
         row = self.manifest.iloc[index]
@@ -99,6 +143,8 @@ class WaveAugmentDataset(engine.AudioDataset):
                                       random_crop=self.augment)
         if swap:
             waveform = torch.flip(waveform, dims=[0])
+        if self.augment and self.reverb_prob and random.random() < self.reverb_prob:
+            waveform = apply_reverb(waveform, self.rt60_range, self.drr_range)
         if self.augment and self.noise_prob and random.random() < self.noise_prob:
             waveform = colored_stereo_noise(waveform, *self.snr_range)
         features = T.extract_spatial_features(waveform, target_rate, self.feature_config)
@@ -137,12 +183,10 @@ class RollDataset(torch.utils.data.Dataset):
         return item
 
 
-def augmented_loader(frame, seed, *, noise_prob=0.0, snr_range=(10.0, 30.0),
-                     eq_prob=0.0, eq_depth_db=4.0, roll=False):
+def augmented_loader(frame, seed, *, roll=False, **augment):
+    """augment는 WaveAugmentDataset이 그대로 받는다(noise_prob, reverb_prob, eq_prob 등)."""
     config, _ = engine.resolve_config("v4")
-    dataset = WaveAugmentDataset(frame, T.train_audio, True, config,
-                                 noise_prob=noise_prob, snr_range=snr_range,
-                                 eq_prob=eq_prob, eq_depth_db=eq_depth_db)
+    dataset = WaveAugmentDataset(frame, T.train_audio, True, config, **augment)
     if roll:
         dataset = RollDataset(dataset)
     generator = torch.Generator()
@@ -218,7 +262,8 @@ def load_stereo_teacher(fold: int | None, source: str):
 
 
 def train_student(teachers, fit_frame, seed, epochs, log, label,
-                  stereo_teachers=(), mixup_alpha=0.0, **aug):
+                  stereo_teachers=(), mixup_alpha=0.0,
+                  dropout=0.2, weight_decay=1e-4, **aug):
     """v9 학생 B와 같은 증류 설정. 다른 점은 학습 입력 증강과 선생 구성뿐이다."""
     B.configure(use_hand=False)
     hand = torch.zeros(len(fit_frame), 0, device=T.DEVICE)
@@ -233,9 +278,9 @@ def train_student(teachers, fit_frame, seed, epochs, log, label,
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    student = B.MonoTCN(0).to(T.DEVICE)
+    student = B.MonoTCN(0, dropout=dropout).to(T.DEVICE)
     loader, generator = augmented_loader(fit_frame, seed, **aug)
-    optimizer = torch.optim.AdamW(student.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(student.parameters(), lr=1.5e-3, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
     for epoch in range(1, epochs + 1):
         generator.manual_seed(seed * 1000 + epoch)
@@ -435,6 +480,19 @@ EXPERIMENTS = {
     # 학생 B(클래스)만 바꾼다
     "student_noise": dict(kind="student", epochs=48,
                           aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    # 1순위: 합성 잔향 증강 (c2 위에 한 가지만 추가)
+    "student_noise_reverb": dict(kind="student", epochs=48,
+                                 aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0),
+                                          reverb_prob=0.5, rt60_range=(0.15, 0.6),
+                                          drr_range=(0.0, 15.0))),
+    "student_reverb": dict(kind="student", epochs=48,
+                           aug=dict(reverb_prob=0.5, rt60_range=(0.15, 0.6),
+                                    drr_range=(0.0, 15.0))),
+    # 2순위: 정규화 강도
+    "student_noise_do3": dict(kind="student", epochs=48, dropout=0.3,
+                              aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_noise_wd3": dict(kind="student", epochs=48, weight_decay=1e-3,
+                              aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_noise_eq": dict(kind="student", epochs=48,
                              aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0),
                                       eq_prob=0.5, eq_depth_db=4.0)),
@@ -458,6 +516,8 @@ EXPERIMENTS = {
                             aux_weight=0.2, aug=dict(roll=True)),
     "direction_aux05": dict(kind="direction_aux", epochs=48, channels=SLIM95,
                             aux_weight=0.5, aug=dict(roll=True)),
+    "direction_roll_144ep": dict(kind="direction", epochs=144, channels=SLIM95,
+                                 aug=dict(roll=True)),
     "direction_roll_96ep": dict(kind="direction", epochs=96, channels=SLIM95,
                                 aug=dict(roll=True)),
     "direction_roll_s29": dict(kind="direction", epochs=48, channels=SLIM95,
@@ -498,7 +558,9 @@ def run_experiment(name: str, folds_to_run):
                 teachers.append(load_extra_mono_teacher(fold, spec["mono_teacher"]))
             model = train_student(teachers, fit, seed, spec["epochs"], log,
                                   f"{name}-f{fold}", stereo_teachers=stereo,
-                                  mixup_alpha=spec.get("mixup_alpha", 0.0), **spec["aug"])
+                                  mixup_alpha=spec.get("mixup_alpha", 0.0),
+                                  dropout=spec.get("dropout", 0.2),
+                                  weight_decay=spec.get("weight_decay", 1e-4), **spec["aug"])
             preds = {"class_prob": predict_student(model, val, T.train_audio, "train")}
         elif kind == "direction":
             model = train_direction(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
@@ -555,7 +617,9 @@ def run_full(name: str):
             teachers.append(load_extra_mono_teacher(None, spec["mono_teacher"]))
         model = train_student(teachers, frame, seed, spec["epochs"], log, f"{name}-full",
                               stereo_teachers=stereo,
-                              mixup_alpha=spec.get("mixup_alpha", 0.0), **spec["aug"])
+                              mixup_alpha=spec.get("mixup_alpha", 0.0),
+                              dropout=spec.get("dropout", 0.2),
+                              weight_decay=spec.get("weight_decay", 1e-4), **spec["aug"])
     elif kind == "direction":
         model = train_direction(frame, seed, spec["epochs"], log, f"{name}-full",
                                 spec["channels"], **spec["aug"])

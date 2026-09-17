@@ -20,9 +20,11 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+import fusion
 import improve_experiments as X
 
 engine, T = X.engine, X.T
+TOLERANCE_WEIGHT = fusion.TOLERANCE_WEIGHT
 PROJECT_ROOT = Path(__file__).resolve().parent
 IMPROVE = PROJECT_ROOT / "output" / "improve"
 ROLL_RUN = PROJECT_ROOT / "output" / "v9_direction_roll" / "run"
@@ -70,9 +72,17 @@ class StressDataset(Dataset):
                 "azimuth_idx": self.azimuth_to_index[int(row["azimuth"])]}
 
 
-def direction_model(path: Path):
-    slim = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
-    model = engine.SpatialCNN(5, slim, 1, None).to(T.DEVICE)
+def load_model(source: str, path: Path):
+    """방향 전용 SpatialCNN과 다중작업 V4Up을 모두 받는다.
+
+    V4Up은 클래스·방향 머리를 함께 가지므로 잡음 증강이 방향 머리를 상하게
+    하는지 여기서 확인한다. 두 모델 모두 forward가 (클래스, 방향)을 돌려준다.
+    """
+    if source.startswith("v4up"):
+        model = X.Q.V4Up().to(T.DEVICE)
+    else:
+        slim = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
+        model = engine.SpatialCNN(5, slim, 1, None).to(T.DEVICE)
     model.load_state_dict(torch.load(path, map_location=T.DEVICE, weights_only=True))
     return model
 
@@ -106,31 +116,43 @@ def main() -> None:
             if not path.exists():
                 print(f"건너뜀: {path} 없음")
                 continue
-            models[source] = direction_model(path)
+            models[source] = load_model(source, path)
+        truth_class = validation["sound_class"].astype(str).to_numpy()
         for name, rt60, drr, snr in CONDITIONS:
             loader = DataLoader(StressDataset(validation, rt60, drr, snr, args.seed),
                                 shuffle=False, **engine.LOADER_OPTS)
-            probs = {source: [] for source in models}
+            azimuth_probs = {source: [] for source in models}
+            class_probs = {source: [] for source in models}
             with torch.inference_mode():
                 for batch in loader:
                     features = batch["features"].to(T.DEVICE)
                     for source, model in models.items():
                         model.eval()
-                        probs[source].append(
-                            torch.softmax(model(features)[1], -1).cpu().numpy())
+                        class_logit, azimuth_logit = model(features)
+                        azimuth_probs[source].append(
+                            torch.softmax(azimuth_logit, -1).cpu().numpy())
+                        class_probs[source].append(
+                            torch.softmax(class_logit, -1).cpu().numpy())
             for source in models:
                 azimuth = engine.AZ[
-                    (np.concatenate(probs[source]) @ __import__("fusion").TOLERANCE_WEIGHT.T
-                     ).argmax(1)]
+                    (np.concatenate(azimuth_probs[source]) @ TOLERANCE_WEIGHT.T).argmax(1)]
                 error = np.abs(azimuth - truth)
-                rows.append({"fold": fold, "condition": name, "model": source,
-                             "within_5": float((error <= 5).mean() * 100),
-                             "within_10": float((error <= 10).mean() * 100),
-                             "within_20": float((error <= 20).mean() * 100),
-                             "mae": float(error.mean())})
+                row = {"fold": fold, "condition": name, "model": source,
+                       "within_5": float((error <= 5).mean() * 100),
+                       "within_10": float((error <= 10).mean() * 100),
+                       "within_20": float((error <= 20).mean() * 100),
+                       "mae": float(error.mean())}
+                if source.startswith("v4up"):
+                    # 방향 전용 모델의 클래스 머리는 학습되지 않았으므로 V4Up만 잰다.
+                    predicted = engine.CLASS_NAMES[
+                        np.concatenate(class_probs[source]).argmax(1)]
+                    row["class_accuracy"] = float((predicted == truth_class).mean() * 100)
+                rows.append(row)
+                extra = (f"  클래스 {row['class_accuracy']:6.2f}%"
+                         if "class_accuracy" in row else "")
                 print(f"  fold{fold} {name:<14} {source:<22} "
-                      f"±5 {rows[-1]['within_5']:6.2f}%  ±10 {rows[-1]['within_10']:6.2f}%  "
-                      f"MAE {rows[-1]['mae']:6.3f}°", flush=True)
+                      f"±5 {row['within_5']:6.2f}%  ±10 {row['within_10']:6.2f}%  "
+                      f"MAE {row['mae']:6.3f}°{extra}", flush=True)
 
     table = pd.DataFrame(rows)
     output = PROJECT_ROOT / "output" / "azimuth_stress"

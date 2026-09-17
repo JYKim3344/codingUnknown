@@ -528,6 +528,10 @@ EXPERIMENTS = {
                                seed_shift=12, aug=dict(roll=True)),
     # V4Up만 바꾼다
     "v4up_roll": dict(kind="v4up", epochs=48, aug=dict(roll=True)),
+    # 세 모델 중 V4Up만 아직 잡음 증강을 받지 않았다. 다중작업이라 방향 머리가
+    # 상할 수 있으므로 clean OOF뿐 아니라 stress test로 방향 머리를 함께 확인한다.
+    "v4up_noise": dict(kind="v4up", epochs=48,
+                       aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "v4up_eq": dict(kind="v4up", epochs=48, aug=dict(eq_prob=0.5, eq_depth_db=4.0)),
 }
 

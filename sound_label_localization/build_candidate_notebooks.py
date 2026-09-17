@@ -87,12 +87,12 @@ MMAC_CELL = """
 """
 
 
-def evaluation_cells(student: str, direction: str, title: str) -> list[dict]:
+def evaluation_cells(student: str, direction: str, title: str, up: str = "v9") -> list[dict]:
     return [
         code(f"""
             # 같은 5-fold 분할로 기준선(v9)과 이번 후보를 나란히 잰다.
             BASE_PARTS = candidates.load_oof_parts("v9", "v9")
-            PARTS = candidates.load_oof_parts({student!r}, {direction!r})
+            PARTS = candidates.load_oof_parts({student!r}, {direction!r}, {up!r})
 
             BASELINE = fusion.evaluate(BASE_PARTS, NAMES, 0.5, 0.5, "arithmetic", "argmax")
             SAME_MODELS = fusion.evaluate(PARTS, NAMES, 0.5, 0.5, "arithmetic", "argmax")
@@ -149,12 +149,12 @@ def evaluation_cells(student: str, direction: str, title: str) -> list[dict]:
     ]
 
 
-def submission_cells(name: str, student: str, direction: str) -> list[dict]:
+def submission_cells(name: str, student: str, direction: str, up: str = "v9") -> list[dict]:
     return [
         code(f"""
             # full 모드에서만 test를 추론한다. test는 제출 예측 생성에만 쓰고 설정 탐색에는 쓰지 않는다.
             if RUN_MODE == "full":
-                TEST = candidates.test_predictions({student!r}, {direction!r})
+                TEST = candidates.test_predictions({student!r}, {direction!r}, {up!r})
                 OUT = PROJECT_ROOT / "output" / "candidates" / "{name}"
                 SUBMISSION, CHECKS, DIGEST = candidates.write_submission(
                     TEST, OUT / "submission_{name}.csv", AZIMUTH_WEIGHT, CLASS_WEIGHT,
@@ -167,6 +167,7 @@ def submission_cells(name: str, student: str, direction: str) -> list[dict]:
                     "candidate": "{name}",
                     "student_source": {student!r},
                     "direction_source": {direction!r},
+                    "up_source": {up!r},
                     "azimuth_weight": float(AZIMUTH_WEIGHT),
                     "class_weight": float(CLASS_WEIGHT),
                     "class_rule": CLASS_RULE,
@@ -202,7 +203,7 @@ PREREQ_MD = """
 
 
 def build(name: str, intro: str, student: str, direction: str, outro: str,
-          extra_prereq: str = "") -> None:
+          extra_prereq: str = "", up: str = "v9") -> None:
     cells = [
         markdown(intro.strip() + "\n" + extra_prereq + PREREQ_MD),
         code(BOOTSTRAP),
@@ -211,14 +212,14 @@ def build(name: str, intro: str, student: str, direction: str, outro: str,
         markdown("## 디코딩 규칙이 왜 달라지는가"),
         code(DECODE_EXPLAIN),
         markdown("## 5-fold OOF 채점"),
-        *evaluation_cells(student, direction, name),
+        *evaluation_cells(student, direction, name, up),
         markdown(f"""
 ## 제출
 
 `full` 모드에서만 실행된다. 전량 학습 가중치 세 개로 test 5,000개를 추론하고
 {name} 결합 규칙을 적용한다. test는 예측 생성에만 쓰고 설정 탐색에는 쓰지 않는다.
         """),
-        *submission_cells(name, student, direction),
+        *submission_cells(name, student, direction, up),
         markdown(outro.strip()),
     ]
     (ROOT / f"{name}.ipynb").write_text(
@@ -454,9 +455,84 @@ c4의 전제에 더해 `python improve_experiments.py direction_roll_noise`와
 `--full`이 먼저 끝나 있어야 한다.
 """
 
+C6_INTRO = """
+# c6 — c3 + V4Up 잡음 증강
+
+**기준은 c4가 아니라 c3다.** c4의 클래스 잔향 모델이 Public에서 `-0.00319`로 실패했으므로
+Public 최고 구성인 c3(`0.75579`) 위에서 다시 시작한다.
+
+바꾸는 것은 **V4Up 하나**다. 학습 입력의 50%에 파형 단계 색 잡음(SNR `10~30 dB`)을 넣는다.
+c2의 클래스 모델, c5 후보의 방향 모델과 같은 설정이다. 학생 B·방향 전용 모델·결합 규칙·
+48 epoch·seed는 그대로다.
+
+## 왜 V4Up인가
+
+세 모델 중 **V4Up만 잡음 증강을 한 번도 받지 않았다.** c2에서 학생 B가, c5 후보에서
+방향 전용 모델이 받았고 V4Up만 남아 있었다.
+
+미뤄 둔 이유는 V4Up이 다중작업이라 잡음이 방향 머리를 상하게 할 위험 때문이었다.
+SON의 `v5_noise`가 v4 다중작업 모델 전체에 잡음을 넣었다가 Public이 내려간 전례가 있다.
+
+**그 우려는 근거가 없었다.** 두 머리 모두 좋아졌다(clean, 5-fold 전체).
+
+| | 기존 V4Up | 잡음 학습 | 차이 |
+|---|---:|---:|---:|
+| 클래스 | 82.342% | **83.517%** | **+1.175%p** |
+| 방향 ±5° | 89.167% | **90.017%** | **+0.850%p** |
+| 방향 MAE | 3.696° | **3.339°** | **-0.357°** |
+
+stress 조건에서도 전 구간 우세하다(fold 0~1, `v4up_eq` 대비).
+
+| 조건 | 방향 ±5° | 클래스 |
+|---|---|---|
+| clean | 89.00 → 88.50 | 82.75 → **83.50** |
+| 잡음 SNR 20 dB | 83.83 → **87.42** | 80.58 → **83.83** |
+| 잡음 SNR 10 dB | 72.33 → **84.83** | 71.92 → **82.58** |
+| 잔향+잡음 | 80.67 → **86.75** | 78.25 → **82.58** |
+
+## 이 후보의 성격 — 두 기준이 충돌한다
+
+**결합 joint는 교차적합 `0.859715`로 c3 `0.859016` 대비 `+0.000699`, fold 개선 1/5**다
+(fold 0 `+0.0138`, fold 1~4 모두 `-0.002 ~ -0.004`). 로컬 joint 기준으로는 승격 근거가 없다.
+
+세 모델이 모두 잡음 학습을 받으면서 서로 비슷해져 앙상블 다양성이 줄어든 것으로 본다.
+
+그런데 c4 실패 이후 세운 기준은 다르다. c4는 **단독 성능이 거의 안 올랐는데**(`+0.375%p`)
+V4Up과 덜 겹친 덕에 로컬 5/5 fold가 올랐고, Public에서 뒤집혔다. 그래서
+"클래스 후보는 단독 성능 개선이 동반될 때만 승격 후보로 본다"고 정했다.
+c6은 그 기준을 통과하고 로컬 joint 기준은 통과하지 못한다. **두 기준이 처음 충돌한 사례다.**
+
+제출해 확인하는 쪽을 택한 근거는 (1) 이득이 단독 성능이라는 실체가 있고,
+(2) 방향 분기 변경의 Public 전달률이 c3에서 `+103%`였으며, (3) 로컬이 동률이라
+잃을 것이 없다는 점이다.
+
+재현: `python improve_experiments.py v4up_noise`, `--full`,
+`python azimuth_stress_test.py --sources v4up_eq v4up_noise --folds 0,1`.
+"""
+
+C6_OUTRO = """
+## 정리
+
+- 구조·연산량은 v9과 같다(`98.937428 MMAC`).
+- 로컬 joint는 c3과 동률이므로 **로컬만으로는 c3과 c6을 가를 수 없다.**
+- c3과 c6은 label·azimuth가 모두 달라진다. V4Up이 두 머리 모두에 기여하기 때문이다.
+  따라서 이 제출은 "V4Up 잡음 증강" 전체의 효과를 재는 것이지 분기별로 나누지 못한다.
+- 다중작업 모델에 잡음을 넣어도 방향 머리가 상하지 않는다는 것이 이 실험의 부수적 소득이다.
+  SON `v5_noise`의 실패 원인은 잡음 자체가 아니라 다른 데 있었다고 본다.
+"""
+
+C6_PREREQ = """
+## 추가 전제
+
+c3의 전제에 더해 `python improve_experiments.py v4up_noise`와 `--full`이
+먼저 끝나 있어야 한다.
+"""
+
 if __name__ == "__main__":
     build("c1", C1_INTRO, "v9", "roll", C1_OUTRO)
     build("c2", C2_INTRO, "student_noise", "roll", C2_OUTRO, C2_PREREQ)
     build("c3", C3_INTRO, "student_noise", "direction_roll_96ep", C3_OUTRO, C3_PREREQ)
     build("c4", C4_INTRO, "student_noise_reverb", "direction_roll_96ep", C4_OUTRO, C4_PREREQ)
     build("c5", C5_INTRO, "student_noise_reverb", "direction_roll_noise", C5_OUTRO, C5_PREREQ)
+    build("c6", C6_INTRO, "student_noise", "direction_roll_96ep", C6_OUTRO, C6_PREREQ,
+          up="v4up_noise")

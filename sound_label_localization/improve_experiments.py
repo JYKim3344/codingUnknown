@@ -516,6 +516,10 @@ EXPERIMENTS = {
                             aux_weight=0.2, aug=dict(roll=True)),
     "direction_aux05": dict(kind="direction_aux", epochs=48, channels=SLIM95,
                             aux_weight=0.5, aug=dict(roll=True)),
+    # stress test에서 방향 모델이 잡음에 크게 약한 것이 드러나 추가한 실험
+    "direction_roll_noise": dict(kind="direction", epochs=96, channels=SLIM95,
+                                 aug=dict(roll=True, noise_prob=0.5,
+                                          snr_range=(10.0, 30.0))),
     "direction_roll_144ep": dict(kind="direction", epochs=144, channels=SLIM95,
                                  aug=dict(roll=True)),
     "direction_roll_96ep": dict(kind="direction", epochs=96, channels=SLIM95,

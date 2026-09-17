@@ -342,7 +342,121 @@ c2의 전제에 더해 `python improve_experiments.py direction_roll_96ep`와
 `python improve_experiments.py direction_roll_96ep --full`이 먼저 끝나 있어야 한다.
 """
 
+C4_INTRO = """
+# c4 — c3 + 클래스 모델 합성 잔향 증강
+
+클래스 분기 하나만 다시 학습한다. c2의 색 잡음 증강 위에 **합성 잔향 하나만** 더한다.
+
+- 지수 감쇠 가우시안 잡음으로 RIR을 직접 만든다. rt60 `0.15~0.6 s`, DRR `0~15 dB`,
+  적용 확률 `0.5`. 외부 RIR 파일은 규정상 쓸 수 없으므로 수식으로만 생성한다.
+- FFT 합성곱 후 원래 길이로 자르고 출력 RMS를 입력 RMS에 맞춘다.
+- 선생 3개·증류 설정·48 epoch·seed·V4Up·방향 모델·결합 규칙은 그대로다.
+
+## 왜 통하는가 — 강건성이 아니라 다양성
+
+잔향 학생은 **혼자서는 거의 안 세졌다**(fold 0 단독 `87.46% → 87.83%`). 그런데 결합하면
+클래스 정확도가 `+0.58~0.63%p` 오른다. V4Up과의 예측 일치율이 `84.4% → 83.8%`로
+떨어진 것이 이유다. 더 강해진 것이 아니라 **더 달라져서** 앙상블 상보성이 좋아졌다.
+
+## 주의 — 이 증강은 클래스 모델 전용이다
+
+좌우에 같은 RIR을 걸어도 IPD 채널은 보존되지 않는다. 실측 잔차(고에너지 구간 rms,
+값 범위 `[-1, 1]`)는 ILD `0.06~0.11`, cos/sin(IPD) `0.26~0.44`다. 400 샘플 분석창보다
+잔향 꼬리가 훨씬 길기 때문이다. 학생 B는 모노 로그멜만 쓰므로 무관하지만,
+방향 전용 모델이나 V4Up에 그대로 쓰면 안 된다.
+
+재현: `python improve_experiments.py student_noise_reverb` (5-fold),
+`python improve_experiments.py student_noise_reverb --full` (전량 학습).
+"""
+
+C4_OUTRO = """
+## 정리
+
+- 구조·연산량은 v9과 같다(`98.937428 MMAC`). 학습 입력 증강 한 가지만 추가됐다.
+- 5/5 fold에서 개선됐고 fold별 Δ는 `+0.0054 / +0.0062 / +0.0048 / +0.0091 / +0.0106`이다.
+- 교차적합 설정이 fold마다 갈렸으므로(방위 `0.25~0.35`, 클래스 `0.25~0.35`)
+  정직한 추정값은 교차적합 OOF 쪽으로 본다.
+- 클래스 분기 변경의 Public 전달률은 c2에서 `24%`로 관측됐다. 로컬 `+0.0059`가
+  그대로 전달되리라 보지 않는다.
+"""
+
+C4_PREREQ = """
+## 추가 전제
+
+c3의 전제에 더해 `python improve_experiments.py student_noise_reverb`와
+`--full`이 먼저 끝나 있어야 한다.
+"""
+
+C5_INTRO = """
+# c5 — c4 + 방향 전용 모델 잡음 증강 (강건성 후보)
+
+방향 분기 하나만 다시 학습한다. c3의 96 epoch·time-roll 위에 **색 잡음 증강 하나만** 더한다.
+적용 확률 `0.5`, SNR `10~30 dB`로 c2의 클래스 쪽 설정과 같다.
+
+## 왜 하는가 — stress test가 찾아낸 취약점
+
+로컬 clean OOF의 방향 ±5°는 `94~95%`로 천장에 붙어 있어 방향 후보를 가르지 못한다.
+그래서 `azimuth_stress_test.py`로 train만으로 만든 합성 손상 조건에서 다시 쟀다.
+
+| 조건 | 기존 방향 모델 ±5° | clean 대비 |
+|---|---:|---:|
+| clean | 93.92% | — |
+| 잔향 rt60 0.3 s | 93.92% | 0.00%p |
+| 잔향 rt60 0.6 s | 93.92% | 0.00%p |
+| 잡음 SNR 20 dB | 82.08% | **-11.84%p** |
+| 잡음 SNR 10 dB | 66.00% | **-27.92%p** |
+
+**잔향에는 무해하고 잡음에만 무너진다.** 그런데 방향 전용 모델은 v9 이래 한 번도
+잡음 증강으로 학습된 적이 없다. 클래스 쪽만 c2에서 잡음을 받았다.
+
+## 결과
+
+| 조건 | 기존(96ep) | 잡음 학습 | 차이 |
+|---|---:|---:|---:|
+| clean | 93.92% | 94.17% | +0.25%p |
+| 잔향 rt60 0.3 s | 93.92% | 94.08% | +0.16%p |
+| 잔향 rt60 0.6 s | 93.92% | 94.33% | +0.41%p |
+| 잡음 SNR 20 dB | 82.08% | **93.17%** | **+11.09%p** |
+| 잡음 SNR 10 dB | 66.00% | **89.58%** | **+23.58%p** |
+| 잔향+잡음 | 76.00% | **92.67%** | **+16.67%p** |
+
+모든 조건에서 우세하다. 다만 **clean OOF에서는 `-0.00055`로 사실상 동률**이라
+기존 승격 기준(joint 개선)만으로는 채택 근거가 없다.
+
+## 이 후보의 성격
+
+c1~c4는 로컬 joint가 올라서 채택한 것이고, **c5는 로컬이 동률인데 강건성을 보고 고른 것**이다.
+로컬 지표가 포화한 분기에서 후보를 고르려면 다른 잣대가 필요하다는 판단이다.
+
+한계도 분명하다. stress 잡음은 **학습에 쓴 잡음과 같은 종류**라 자기가 본 손상에 강한 것은
+당연하다. 실제 미학습 배경 녹음에 대한 이득은 이보다 작을 것이다. clean·잔향에서도
+손해가 없다는 점이 채택 근거이고, 잡음 구간의 수치 자체를 기대값으로 보지는 않는다.
+
+재현: `python improve_experiments.py direction_roll_noise` (5-fold), `--full` (전량 학습),
+`python azimuth_stress_test.py --sources direction_roll_96ep direction_roll_noise --folds 0,1`.
+"""
+
+C5_OUTRO = """
+## 정리
+
+- 구조·연산량은 v9과 같다(`98.937428 MMAC`).
+- clean OOF는 c4와 동률이므로 **로컬 점수로는 c4와 c5를 가를 수 없다.**
+  Public·Private에 배경 잡음이 있는 만큼만 c5가 유리하다.
+- 방향 분기 변경의 Public 전달률은 c2→c3에서 `128%`로 관측됐지만 표본이 하나뿐이다.
+- c4와 c5는 label이 완전히 같고 azimuth만 다르다. 둘을 함께 제출하면
+  방향 잡음 증강의 효과만 분리해서 확인할 수 있다.
+"""
+
+C5_PREREQ = """
+## 추가 전제
+
+c4의 전제에 더해 `python improve_experiments.py direction_roll_noise`와
+`--full`이 먼저 끝나 있어야 한다.
+"""
+
 if __name__ == "__main__":
     build("c1", C1_INTRO, "v9", "roll", C1_OUTRO)
     build("c2", C2_INTRO, "student_noise", "roll", C2_OUTRO, C2_PREREQ)
     build("c3", C3_INTRO, "student_noise", "direction_roll_96ep", C3_OUTRO, C3_PREREQ)
+    build("c4", C4_INTRO, "student_noise_reverb", "direction_roll_96ep", C4_OUTRO, C4_PREREQ)
+    build("c5", C5_INTRO, "student_noise_reverb", "direction_roll_noise", C5_OUTRO, C5_PREREQ)

@@ -32,11 +32,21 @@ MMAC = {"v4up": 36.9352, "student": 33.209536, "direction": 28.792692}
 MMAC_VARIANTS = {"stereo_mel64": 36.9328, "student_mel128": 32.4160,
                  "direction_mel128": 29.2157}
 # 구성원별 특징 설정
-UP_CONFIG = {"stereo_mel64": "v4"}
-STUDENT_CONFIG = {"student_mel128": "v4+mel128", "student_mel96": "v4+mel96"}
+UP_CONFIG = {"stereo_mel64": "v4", "stereo_se": "v4"}
+STUDENT_CONFIG = {"student_mel128": "v4+mel128", "student_mel96": "v4+mel96",
+                  "student_mel128_se": "v4+mel128"}
+# 구조 변형: 기본과 다른 클래스를 써야 하는 구성원
+STUDENT_ARCH = {"student_mel128_se": "se"}
+DIRECTION_ARCH = {"direction_attn": ("attn", 4), "direction_fk4": ("gap", 4),
+                  "direction_attnse": ("attnse", 4), "direction_attn_fk8": ("attn", 8)}
+UP_ARCH = {"stereo_se": "se"}
 DIRECTION_CONFIG = {"direction_mel128": "v4+mel128", "direction_mel96": "v4+mel96",
                     "direction_mel128_noise": "v4+mel128",
-                    "direction_mel128_noise_hard": "v4+mel128"}
+                    "direction_mel128_noise_hard": "v4+mel128",
+                    "direction_hrtf": "v4+mel128",
+                    "direction_hrtf_strong": "v4+mel128",
+                    "direction_attn": "v4+mel128", "direction_fk4": "v4+mel128",
+                    "direction_attnse": "v4+mel128", "direction_attn_fk8": "v4+mel128"}
 MMAC_LIMIT = 100.0
 
 
@@ -187,7 +197,8 @@ def test_predictions(student: str = "v9", direction: str = "v9", up: str = "v9")
     up_loader, _ = loader_for(up_config)
     class_only = up.startswith("stereo")
     if class_only:
-        up_model = improve.StereoTCN(shape_for(up_config, 5)).to(T.DEVICE)
+        up_model = improve.StereoTCN(shape_for(up_config, 5),
+                                     se=UP_ARCH.get(up) == "se").to(T.DEVICE)
     else:
         up_model = Q.V4Up().to(T.DEVICE)
     up_model.load_state_dict(torch.load(up_path, map_location=T.DEVICE, weights_only=True))
@@ -206,8 +217,11 @@ def test_predictions(student: str = "v9", direction: str = "v9", up: str = "v9")
     # --- 학생 B ---
     student_config = STUDENT_CONFIG.get(student, "v4")
     student_loader, _ = loader_for(student_config)
-    with improve.mono_input_shape(shape_for(student_config, 1)):
-        student_model = B.MonoTCN(0).to(T.DEVICE)
+    if STUDENT_ARCH.get(student) == "se":
+        student_model = improve.MonoSETCN(shape_for(student_config, 1)).to(T.DEVICE)
+    else:
+        with improve.mono_input_shape(shape_for(student_config, 1)):
+            student_model = B.MonoTCN(0).to(T.DEVICE)
     student_model.load_state_dict(
         torch.load(student_path, map_location=T.DEVICE, weights_only=True))
     hand = torch.zeros(len(ids), 0, device=T.DEVICE)
@@ -217,7 +231,8 @@ def test_predictions(student: str = "v9", direction: str = "v9", up: str = "v9")
     direction_config = DIRECTION_CONFIG.get(direction, "v4")
     direction_loader, _ = loader_for(direction_config)
     slim = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
-    direction_model = engine.SpatialCNN(5, slim, 1, None).to(T.DEVICE)
+    arch, freq_keep = DIRECTION_ARCH.get(direction, ("gap", 1))
+    direction_model = improve.build_direction_model(slim, arch, freq_keep).to(T.DEVICE)
     direction_model.load_state_dict(
         torch.load(direction_path, map_location=T.DEVICE, weights_only=True))
     direction_class, direction_azimuth = engine.predict(direction_model, direction_loader, False)

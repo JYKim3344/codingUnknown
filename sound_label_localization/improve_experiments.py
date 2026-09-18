@@ -232,11 +232,44 @@ class WaveAugmentDataset(engine.AudioDataset):
         return item
 
 
-class StereoTCN(torch.nn.Module):
-    """MonoTCN 구조 그대로, 입력만 5채널 spatial feature. 클래스 전용.
+class SqueezeExcite(torch.nn.Module):
+    """채널 어텐션. 오디오 CNN에서 값싸고 안정적으로 듣는 블록이다.
 
-    V4Up 교체 후보다. V4Up의 클래스 머리는 다중작업의 부산물이라 단독 `82.342%`에
-    그쳤다. 처음부터 클래스만 배우면서 스테레오 시야는 유지하는 것이 목표다.
+    채널당 전역 평균을 내고 두 단 FC로 채널별 가중치를 만든다.
+    160채널·reduction 8 기준 약 6,400 MAC이라 연산량은 사실상 공짜다.
+    """
+
+    def __init__(self, channels, reduction=8):
+        super().__init__()
+        hidden = max(4, channels // reduction)
+        self.fc1 = torch.nn.Linear(channels, hidden)
+        self.fc2 = torch.nn.Linear(hidden, channels)
+
+    def forward(self, x):
+        weight = torch.sigmoid(self.fc2(F.silu(self.fc1(x.mean((2, 3))))))
+        return x * weight[:, :, None, None]
+
+
+class SEDepthwiseBlock(torch.nn.Module):
+    """DepthwiseSeparableBlock에 SE만 추가한다. 나머지는 동일하다."""
+
+    def __init__(self, in_channels, out_channels, stride=(1, 1), reduction=8):
+        super().__init__()
+        self.depthwise = T.ConvNormActivation(in_channels, in_channels, 3, stride, in_channels)
+        self.pointwise = T.ConvNormActivation(in_channels, out_channels, 1, (1, 1))
+        self.se = SqueezeExcite(out_channels, reduction)
+        self.use_residual = stride == (1, 1) and in_channels == out_channels
+
+    def forward(self, inputs):
+        out = self.se(self.pointwise(self.depthwise(inputs)))
+        return out + inputs if self.use_residual else out
+
+
+class MonoSETCN(torch.nn.Module):
+    """학생 B(MonoTCN)와 같은 구조에 SE 채널 어텐션만 추가한다.
+
+    클래스 모델은 학습 데이터를 100% 암기하고 검증은 88%대다. 용량이 아니라
+    일반화가 병목이므로, 용량을 늘리는 대신 **채널 재보정**으로 표현을 정리한다.
     """
 
     def __init__(self, input_shape, channels=None, width=96, dilations=(1, 2, 4),
@@ -246,7 +279,85 @@ class StereoTCN(torch.nn.Module):
         strides = tuple(T.DEFAULT_STRIDES[:6]) + ((2, 1), (1, 1))
         self.stem = T.ConvNormActivation(input_shape[0], channels[0], 3, (2, 2))
         self.blocks = torch.nn.Sequential(*[
-            T.DepthwiseSeparableBlock(i, o, st)
+            SEDepthwiseBlock(i, o, st)
+            for i, o, st in zip(channels[:-1], channels[1:], strides)])
+        with torch.no_grad():
+            freq_bins = self.blocks(self.stem(torch.zeros(1, *input_shape))).shape[2]
+        self.squeeze = torch.nn.Sequential(
+            torch.nn.Conv2d(channels[-1], width, (freq_bins, 1), bias=False),
+            torch.nn.BatchNorm2d(width), torch.nn.SiLU())
+        self.temporal = torch.nn.ModuleList([
+            torch.nn.Sequential(
+                torch.nn.Conv2d(width, width, (1, 3), padding=(0, d), dilation=(1, d),
+                                bias=False),
+                torch.nn.BatchNorm2d(width), torch.nn.SiLU())
+            for d in dilations])
+        self.attention = torch.nn.Conv2d(width, 1, 1)
+        self.dropout = torch.nn.Dropout(dropout)
+        self.classify = torch.nn.Linear(width, len(T.SOUND_CLASSES))
+
+    def forward(self, x, hand=None):
+        h = self.squeeze(self.blocks(self.stem(x)))
+        for layer in self.temporal:
+            h = h + layer(h)
+        pooled = (h * torch.softmax(self.attention(h), dim=-1)).sum(-1).flatten(1)
+        return self.classify(self.dropout(pooled))
+
+
+class DirectionAttnCNN(torch.nn.Module):
+    """방향 전용 모델의 pooling만 바꾼다. 몸통(stem + DepthwiseSeparable 8단)은 그대로다.
+
+    기존 `engine.SpatialCNN`은 `AdaptiveAvgPool2d((1, 1))`로 주파수와 시간을 모두 평균한다.
+    두 가지를 잃는다.
+
+    - **주파수 평균**: 측면 방향의 핵심 단서인 주파수별 ILD 패턴이 지워진다.
+      mel128이 외곽 각도에서 `+1.22%p`를 낸 이유가 주파수 해상도인데 마지막에 뭉갠다.
+    - **시간 평균**: 잡음이 센 프레임과 약한 프레임을 똑같이 취급한다.
+      c8이 통한 이유가 잡음 강건성인데 정작 프레임을 고르지 못한다.
+
+    클래스 모델들(MonoTCN·StereoTCN·V4Up)은 이미 시간 어텐션을 쓴다.
+    **방향 모델만 단순 평균으로 남아 있었다.**
+    """
+
+    def __init__(self, input_channels, channels, freq_keep=4, dropout=0.15, se=False):
+        super().__init__()
+        block = SEDepthwiseBlock if se else T.DepthwiseSeparableBlock
+        self.stem = T.ConvNormActivation(input_channels, channels[0], 3, (2, 2))
+        self.blocks = torch.nn.Sequential(*[
+            block(i, o, st)
+            for i, o, st in zip(channels[:-1], channels[1:], T.DEFAULT_STRIDES)])
+        self.attention = torch.nn.Conv2d(channels[-1], 1, 1)
+        self.freq_pool = torch.nn.AdaptiveAvgPool2d((freq_keep, 1))
+        self.dropout = torch.nn.Dropout(dropout)
+        embed = channels[-1] * freq_keep
+        self.sound_head = torch.nn.Linear(embed, len(T.SOUND_CLASSES))
+        self.azimuth_head = torch.nn.Linear(embed, len(T.AZIMUTHS))
+
+    def forward(self, inputs):
+        h = self.blocks(self.stem(inputs))                 # (B, C, F, T)
+        # 프레임별 중요도. 주파수축으로 평균해 시간 가중치만 뽑는다.
+        weights = torch.softmax(self.attention(h).mean(2, keepdim=True), dim=-1)
+        h = (h * weights).sum(-1, keepdim=True)            # 시간 가중합 → (B, C, F, 1)
+        embedding = self.dropout(self.freq_pool(h).flatten(1))
+        return self.sound_head(embedding), self.azimuth_head(embedding)
+
+
+class StereoTCN(torch.nn.Module):
+    """MonoTCN 구조 그대로, 입력만 5채널 spatial feature. 클래스 전용.
+
+    V4Up 교체 후보다. V4Up의 클래스 머리는 다중작업의 부산물이라 단독 `82.342%`에
+    그쳤다. 처음부터 클래스만 배우면서 스테레오 시야는 유지하는 것이 목표다.
+    """
+
+    def __init__(self, input_shape, channels=None, width=96, dilations=(1, 2, 4),
+                 dropout=0.2, se=False):
+        super().__init__()
+        channels = channels or T.DEFAULT_CHANNELS
+        strides = tuple(T.DEFAULT_STRIDES[:6]) + ((2, 1), (1, 1))
+        block = SEDepthwiseBlock if se else T.DepthwiseSeparableBlock
+        self.stem = T.ConvNormActivation(input_shape[0], channels[0], 3, (2, 2))
+        self.blocks = torch.nn.Sequential(*[
+            block(i, o, st)
             for i, o, st in zip(channels[:-1], channels[1:], strides)])
         with torch.no_grad():
             freq_bins = self.blocks(self.stem(torch.zeros(1, *input_shape))).shape[2]
@@ -388,7 +499,7 @@ def load_stereo_teacher(fold: int | None, source: str):
 
 def train_student(teachers, fit_frame, seed, epochs, log, label,
                   stereo_teachers=(), mixup_alpha=0.0,
-                  dropout=0.2, weight_decay=1e-4, config_name="v4", **aug):
+                  dropout=0.2, weight_decay=1e-4, config_name="v4", se=False, **aug):
     """v9 학생 B와 같은 증류 설정. 다른 점은 학습 입력 증강과 선생 구성뿐이다."""
     B.configure(use_hand=False)
     hand = torch.zeros(len(fit_frame), 0, device=T.DEVICE)
@@ -404,8 +515,12 @@ def train_student(teachers, fit_frame, seed, epochs, log, label,
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    with mono_input_shape(student_input_shape(config_name)):
-        student = B.MonoTCN(0, dropout=dropout).to(T.DEVICE)
+    shape = student_input_shape(config_name)
+    if se:
+        student = MonoSETCN(shape, dropout=dropout).to(T.DEVICE)
+    else:
+        with mono_input_shape(shape):
+            student = B.MonoTCN(0, dropout=dropout).to(T.DEVICE)
     loader, generator = augmented_loader(fit_frame, seed, config_name=config_name, **aug)
     optimizer = torch.optim.AdamW(student.parameters(), lr=1.5e-3, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
@@ -483,12 +598,26 @@ class ToleranceHitLoss(torch.nn.Module):
         return loss
 
 
+def build_direction_model(channels, arch="gap", freq_keep=1):
+    """방향 전용 모델을 만든다.
+
+    gap    : 기존 SpatialCNN (주파수·시간 전역 평균)
+    attn   : 시간 어텐션 + 주파수 밴드 보존
+    attnse : attn에 SE 채널 어텐션 추가
+    """
+    if arch == "attn":
+        return DirectionAttnCNN(5, channels, freq_keep)
+    if arch == "attnse":
+        return DirectionAttnCNN(5, channels, freq_keep, se=True)
+    return engine.SpatialCNN(5, channels, freq_keep, None)
+
+
 def train_direction(fit_frame, seed, epochs, log, label, channels,
-                    config_name="v4", azimuth_loss="soft", **aug):
+                    config_name="v4", azimuth_loss="soft", arch="gap", freq_keep=1, **aug):
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    model = engine.SpatialCNN(5, channels, 1, None).to(T.DEVICE)
+    model = build_direction_model(channels, arch, freq_keep).to(T.DEVICE)
     loader, generator = augmented_loader(fit_frame, seed, config_name=config_name, **aug)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
@@ -570,7 +699,7 @@ def noisy_teachers(fit_frame, fold, log, name, output, epochs, **aug):
 
 
 def train_stereo_student(teachers, fit_frame, seed, epochs, log, label,
-                         config_name="v4", distill=True, dropout=0.2, **aug):
+                         config_name="v4", distill=True, dropout=0.2, se=False, **aug):
     """StereoTCN을 학습한다. V4Up 자리를 대신할 클래스 전용 모델이다.
 
     distill=True면 학생 B와 같은 증류 설정을 쓴다. 선생은 mel64 MonoTCN이므로
@@ -728,6 +857,10 @@ EXPERIMENTS = {
     # 2순위: 클래스 모델 해상도. 선생은 mel64 그대로 두고 학생 입력만 바꾼다.
     # 3순위: V4Up 교체. 학생이 mel128 모노이므로 교체 모델은 mel64 스테레오로 둔다
     # (입력 채널·해상도 두 축에서 모두 달라진다).
+    # 클래스 구조 실험: SE 채널 어텐션
+    "stereo_se": dict(kind="stereo_student", epochs=48, config_name="v4", se=True, aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "student_mel128_se": dict(kind="student", epochs=48, config_name="v4+mel128",
+                              se=True, aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "stereo_mel64": dict(kind="stereo_student", epochs=48, config_name="v4",
                          aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "stereo_mel64_plain": dict(kind="stereo_student", epochs=48, config_name="v4",
@@ -780,6 +913,15 @@ EXPERIMENTS = {
                                             snr_range=(10.0, 30.0))),
     # c8 위에 HRTF 교란을 더한다. c8이 회수한 것은 예측의 25%뿐이라 남은 격차(0.108)의
     # 상당 부분이 미학습 HRTF일 것으로 본다. 0도에서 교란이 0이라 라벨은 깨지지 않는다.
+    # 구조 실험: c8 레시피 고정, pooling만 바꾼다
+    "direction_fk4": dict(kind="direction", epochs=96, channels=SLIM95,
+                          config_name="v4+mel128", freq_keep=4, aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "direction_attn": dict(kind="direction", epochs=96, channels=SLIM95,
+                           config_name="v4+mel128", arch="attn", freq_keep=4, aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "direction_attnse": dict(kind="direction", epochs=96, channels=SLIM95,
+                             config_name="v4+mel128", arch="attnse", freq_keep=4, aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "direction_attn_fk8": dict(kind="direction", epochs=96, channels=SLIM95,
+                               config_name="v4+mel128", arch="attn", freq_keep=8, aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0))),
     "direction_hrtf": dict(kind="direction", epochs=96, channels=SLIM95,
                            config_name="v4+mel128",
                            aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0),
@@ -848,7 +990,8 @@ def run_experiment(name: str, folds_to_run):
                                   mixup_alpha=spec.get("mixup_alpha", 0.0),
                                   dropout=spec.get("dropout", 0.2),
                                   weight_decay=spec.get("weight_decay", 1e-4),
-                                  config_name=spec.get("config_name", "v4"), **spec["aug"])
+                                  config_name=spec.get("config_name", "v4"),
+                                  se=spec.get("se", False), **spec["aug"])
             preds = {"class_prob": predict_student(model, val, T.train_audio, "train",
                                                    spec.get("config_name", "v4"))}
         elif kind == "direction":
@@ -856,7 +999,8 @@ def run_experiment(name: str, folds_to_run):
             model = train_direction(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
                                     spec["channels"], config_name=cfg,
                                     azimuth_loss=spec.get("azimuth_loss", "soft"),
-                                    **spec["aug"])
+                                    arch=spec.get("arch", "gap"),
+                                    freq_keep=spec.get("freq_keep", 1), **spec["aug"])
             preds = {"az_prob": engine.predict(
                 model, plain_loader(val, T.train_audio, "train", cfg), False)[1]}
         elif kind == "stereo_student":
@@ -864,7 +1008,8 @@ def run_experiment(name: str, folds_to_run):
             cfg = spec.get("config_name", "v4")
             model = train_stereo_student(teachers, fit, seed, spec["epochs"], log,
                                          f"{name}-f{fold}", config_name=cfg,
-                                         distill=spec.get("distill", True), **spec["aug"])
+                                         distill=spec.get("distill", True),
+                                         se=spec.get("se", False), **spec["aug"])
             preds = {"class_prob": predict_stereo_student(model, val, T.train_audio,
                                                           "train", cfg)}
         elif kind == "direction_aux":
@@ -920,12 +1065,14 @@ def run_full(name: str):
                               mixup_alpha=spec.get("mixup_alpha", 0.0),
                               dropout=spec.get("dropout", 0.2),
                               weight_decay=spec.get("weight_decay", 1e-4),
-                              config_name=spec.get("config_name", "v4"), **spec["aug"])
+                              config_name=spec.get("config_name", "v4"),
+                              se=spec.get("se", False), **spec["aug"])
     elif kind == "direction":
         model = train_direction(frame, seed, spec["epochs"], log, f"{name}-full",
                                 spec["channels"], config_name=spec.get("config_name", "v4"),
                                 azimuth_loss=spec.get("azimuth_loss", "soft"),
-                                **spec["aug"])
+                                arch=spec.get("arch", "gap"),
+                                freq_keep=spec.get("freq_keep", 1), **spec["aug"])
     elif kind == "stereo_student":
         teachers = []
         if spec.get("distill", True):
@@ -938,7 +1085,8 @@ def run_full(name: str):
                                                   weights_only=True))
         model = train_stereo_student(teachers, frame, seed, spec["epochs"], log,
                                      f"{name}-full", config_name=spec.get("config_name", "v4"),
-                                     distill=spec.get("distill", True), **spec["aug"])
+                                     distill=spec.get("distill", True),
+                                     se=spec.get("se", False), **spec["aug"])
     elif kind == "direction_aux":
         model = train_direction_aux(frame, seed, spec["epochs"], log, f"{name}-full",
                                     spec["channels"], spec["aux_weight"], **spec["aug"])

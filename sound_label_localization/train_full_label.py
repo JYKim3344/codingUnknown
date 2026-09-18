@@ -29,12 +29,18 @@ def main() -> None:
     parser.add_argument("--name", default="noise_mask_full_s17")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument(
+        "--feature-mode",
+        choices=["none", "temporal_maps", "temporal_desc", "spectral_desc", "combined_desc"],
+        default="none",
+    )
     args = parser.parse_args()
     cfg = Config(
         name=args.name,
         seed=args.seed,
         epochs=args.epochs,
         patience=args.epochs,
+        feature_mode=args.feature_mode,
         noise_prob=0.5,
         snr_min=10.0,
         snr_max=30.0,

@@ -34,7 +34,9 @@ MMAC_VARIANTS = {"stereo_mel64": 36.9328, "student_mel128": 32.4160,
 # 구성원별 특징 설정
 UP_CONFIG = {"stereo_mel64": "v4"}
 STUDENT_CONFIG = {"student_mel128": "v4+mel128", "student_mel96": "v4+mel96"}
-DIRECTION_CONFIG = {"direction_mel128": "v4+mel128", "direction_mel96": "v4+mel96"}
+DIRECTION_CONFIG = {"direction_mel128": "v4+mel128", "direction_mel96": "v4+mel96",
+                    "direction_mel128_noise": "v4+mel128",
+                    "direction_mel128_noise_hard": "v4+mel128"}
 MMAC_LIMIT = 100.0
 
 

@@ -109,6 +109,63 @@ def apply_reverb(wave: torch.Tensor, rt60_range, drr_range) -> torch.Tensor:
     return (wet * (dry_rms / wet_rms)).clamp(-1.0, 1.0)
 
 
+HEAD_RADIUS_M = 0.0875      # 성인 머리 반지름 근사
+SPEED_OF_SOUND = 343.0
+
+
+def nominal_itd(azimuth_deg: float) -> float:
+    """Woodworth 근사로 해당 방위각의 공칭 양이간 시간차(초)를 구한다.
+
+    0°에서 0이고 측면으로 갈수록 커진다. 교란 크기를 여기에 비례시켜야
+    **0° 표본의 라벨이 깨지지 않는다.**
+    """
+    theta = math.radians(float(azimuth_deg))
+    return (HEAD_RADIUS_M / SPEED_OF_SOUND) * (theta + math.sin(theta))
+
+
+def hrtf_perturb(wave: torch.Tensor, azimuth_deg: float,
+                 itd_scale=(0.85, 1.15), ild_depth_db=3.0) -> torch.Tensor:
+    """머리·귀 모양이 다른 청취자를 흉내 낸다. 공간 단서 자체를 흔드는 증강이다.
+
+    외부 HRTF 파일은 규정상 쓸 수 없으므로 수식으로만 만든다.
+    색 잡음·합성 잔향과 같은 성격이다.
+
+    두 가지를 건드린다.
+      ITD : 머리 크기 차이. 공칭 ITD를 `itd_scale`배로 바꾼다(분수 지연).
+            머리 반지름의 개인차가 대략 ±15%다.
+      ILD : 귀 모양 차이. 매끄러운 임의 곡선을 좌우에 **반대 부호로** 더한다.
+            좌우 공통 EQ(c4에서 폐기)와 정반대로, 여기서는 공간 단서를 흔드는 것이 목적이다.
+
+    두 교란 모두 크기를 `|sin θ|`와 공칭 ITD에 비례시킨다. 정면(0°)에서는
+    교란이 0이므로 라벨과 모순되지 않는다.
+    """
+    samples = wave.shape[-1]
+    lateral = abs(math.sin(math.radians(float(azimuth_deg))))
+    if lateral < 1e-6:
+        return wave
+    size = 1 << (samples - 1).bit_length()
+    spectrum = torch.fft.rfft(wave, size)
+    freqs = torch.fft.rfftfreq(size, d=1.0 / 16000)
+
+    # --- ITD: 공칭 ITD의 (k-1)배를 추가 지연으로 준다. 왼쪽에 +, 오른쪽에 - 절반씩 ---
+    extra = (random.uniform(*itd_scale) - 1.0) * nominal_itd(azimuth_deg)
+    phase = torch.exp(-2j * math.pi * freqs * (extra / 2.0))
+    spectrum = torch.stack([spectrum[0] * phase, spectrum[1] * torch.conj(phase)])
+
+    # --- ILD: 매끄러운 곡선을 좌우 반대 부호로. 고역일수록 개인차가 크다 ---
+    knots = torch.randn(4) * ild_depth_db * lateral
+    curve = F.interpolate(knots[None, None], size=len(freqs), mode="linear",
+                          align_corners=True)[0, 0]
+    curve = curve * torch.linspace(0.3, 1.0, len(freqs))   # 저역은 덜 흔든다
+    gain = torch.pow(10.0, curve / 40.0)                   # 좌우 합쳐 curve dB 차이
+    spectrum = torch.stack([spectrum[0] * gain, spectrum[1] / gain])
+
+    out = torch.fft.irfft(spectrum, size)[..., :samples]
+    rms_in = wave.square().mean().sqrt().clamp_min(1e-8)
+    rms_out = out.square().mean().sqrt().clamp_min(1e-8)
+    return (out * (rms_in / rms_out)).clamp(-1.0, 1.0)
+
+
 def common_eq_curve(n_mels: int, depth_db: float) -> torch.Tensor:
     """멜 축 위의 매끄러운 임의 이득 곡선. 좌우에 똑같이 더하므로 ILD·IPD는 그대로다."""
     knots = torch.randn(5) * depth_db
@@ -122,7 +179,8 @@ class WaveAugmentDataset(engine.AudioDataset):
 
     def __init__(self, *args, noise_prob=0.0, snr_range=(10.0, 30.0),
                  eq_prob=0.0, eq_depth_db=4.0,
-                 reverb_prob=0.0, rt60_range=(0.15, 0.6), drr_range=(0.0, 15.0), **kwargs):
+                 reverb_prob=0.0, rt60_range=(0.15, 0.6), drr_range=(0.0, 15.0),
+                 hrtf_prob=0.0, itd_scale=(0.85, 1.15), ild_depth_db=3.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.noise_prob = float(noise_prob)
         self.snr_range = snr_range
@@ -131,6 +189,9 @@ class WaveAugmentDataset(engine.AudioDataset):
         self.reverb_prob = float(reverb_prob)
         self.rt60_range = rt60_range
         self.drr_range = drr_range
+        self.hrtf_prob = float(hrtf_prob)
+        self.itd_scale = itd_scale
+        self.ild_depth_db = float(ild_depth_db)
 
     def __getitem__(self, index):
         row = self.manifest.iloc[index]
@@ -144,6 +205,10 @@ class WaveAugmentDataset(engine.AudioDataset):
                                       random_crop=self.augment)
         if swap:
             waveform = torch.flip(waveform, dims=[0])
+        if self.augment and self.hrtf_prob and random.random() < self.hrtf_prob:
+            # 좌우반전 뒤의 유효 방위각을 쓴다. swap이면 부호가 뒤집힌 상태다.
+            effective = -azimuth_value if swap else azimuth_value
+            waveform = hrtf_perturb(waveform, effective, self.itd_scale, self.ild_depth_db)
         if self.augment and self.reverb_prob and random.random() < self.reverb_prob:
             waveform = apply_reverb(waveform, self.rt60_range, self.drr_range)
         if self.augment and self.noise_prob and random.random() < self.noise_prob:
@@ -706,6 +771,29 @@ EXPERIMENTS = {
                             config_name="v4+mel96", aug=dict(roll=True)),
     "direction_mel128": dict(kind="direction", epochs=96, channels=SLIM95,
                              config_name="v4+mel128", aug=dict(roll=True)),
+    # stress 진단: 로컬 clean과 Public의 격차 0.119가 SNR 15 dB 잡음 조건과 거의 일치하고,
+    # 그 격차가 전부 방위각에서 난다(클래스 -0.84%p, 방향 ±5° -16.3%p).
+    # c7의 방향 모델은 time-roll만 받았고 잡음 증강이 없다. 그 구멍을 메운다.
+    "direction_mel128_noise": dict(kind="direction", epochs=96, channels=SLIM95,
+                                   config_name="v4+mel128",
+                                   aug=dict(roll=True, noise_prob=0.5,
+                                            snr_range=(10.0, 30.0))),
+    # c8 위에 HRTF 교란을 더한다. c8이 회수한 것은 예측의 25%뿐이라 남은 격차(0.108)의
+    # 상당 부분이 미학습 HRTF일 것으로 본다. 0도에서 교란이 0이라 라벨은 깨지지 않는다.
+    "direction_hrtf": dict(kind="direction", epochs=96, channels=SLIM95,
+                           config_name="v4+mel128",
+                           aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0),
+                                    hrtf_prob=0.5, itd_scale=(0.90, 1.10),
+                                    ild_depth_db=3.0)),
+    "direction_hrtf_strong": dict(kind="direction", epochs=96, channels=SLIM95,
+                                  config_name="v4+mel128",
+                                  aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0),
+                                           hrtf_prob=0.5, itd_scale=(0.85, 1.15),
+                                           ild_depth_db=6.0)),
+    "direction_mel128_noise_hard": dict(kind="direction", epochs=96, channels=SLIM95,
+                                        config_name="v4+mel128",
+                                        aug=dict(roll=True, noise_prob=0.7,
+                                                 snr_range=(5.0, 25.0))),
     # 학습 목표를 디코딩 목표와 맞춘다. 순수 tolerance 손실과 soft-CE 절반씩 섞은 것.
     "direction_hit": dict(kind="direction", epochs=96, channels=SLIM95,
                           azimuth_loss="tolerance", aug=dict(roll=True)),

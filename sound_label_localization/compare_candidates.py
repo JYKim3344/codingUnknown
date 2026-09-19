@@ -43,9 +43,18 @@ COMBOS = {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", nargs="*", default=None)
+    parser.add_argument("--members", nargs=3, action="append", default=None,
+                        metavar=("STUDENT", "DIRECTION", "UP"),
+                        help="임의 구성원 3개를 직접 지정한다. 여러 번 줄 수 있다.")
+    parser.add_argument("--labels", nargs="*", default=None)
     args = parser.parse_args()
+    combos = dict(COMBOS)
+    if args.members:
+        labels = args.labels or [f"{m[0]}|{m[1]}|{m[2]}" for m in args.members]
+        combos = {label: (m[0], m[1], m[2], None, None)
+                  for label, m in zip(labels, args.members)}
     rows, crossfits = [], {}
-    for name, (student, direction, up, aw, cw) in COMBOS.items():
+    for name, (student, direction, up, aw, cw) in combos.items():
         if args.only and name not in args.only:
             continue
         if name == "v9+roll(argmax·산술)":

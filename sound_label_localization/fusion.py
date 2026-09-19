@@ -74,7 +74,7 @@ def geometric_blend(first: np.ndarray, second: np.ndarray, weight: float) -> np.
 
 def fuse(part: dict, azimuth_weight: float, class_weight: float,
          class_rule: str = "geometric", decode: str = "expected",
-         direction_class_weight: float = 0.0):
+         direction_class_weight: float = 0.0, third_weight: float = 0.0):
     """한 fold(또는 test)의 예측을 최종 클래스 확률·각도로 바꾼다.
 
     direction_class_weight > 0이면 방향 모델의 보조 클래스 머리를 세 번째 구성원으로 더한다.
@@ -82,6 +82,11 @@ def fuse(part: dict, azimuth_weight: float, class_weight: float,
     """
     mixer = geometric_blend if class_rule == "geometric" else blend
     class_prob = mixer(part["up_c"], part["student"], class_weight)
+    if third_weight > 0.0:
+        # 세 번째 클래스 구성원. 기존 두 모델의 비율은 유지하고 그 위에 섞는다.
+        if "third" not in part:
+            raise KeyError("세 번째 클래스 구성원 예측(third)이 없다.")
+        class_prob = mixer(class_prob, part["third"], 1.0 - third_weight)
     if part.get("class_only_partner"):
         # V4Up 자리를 클래스 전용 모델이 대신하면 방위각 출력이 없다.
         # 이때 방위각은 방향 전용 모델 하나로만 정한다(azimuth_weight는 쓰이지 않는다).
@@ -95,12 +100,13 @@ def fuse(part: dict, azimuth_weight: float, class_weight: float,
 
 
 def evaluate(parts, names, azimuth_weight, class_weight,
-             class_rule="geometric", decode="expected", direction_class_weight=0.0):
+             class_rule="geometric", decode="expected", direction_class_weight=0.0,
+             third_weight=0.0):
     """여러 fold를 이어 붙여 joint와 보조 지표를 낸다."""
     true_class = np.concatenate([p["true_class"] for p in parts])
     true_azimuth = np.concatenate([p["true_azimuth"] for p in parts])
     fused = [fuse(p, azimuth_weight, class_weight, class_rule, decode,
-                  direction_class_weight) for p in parts]
+                  direction_class_weight, third_weight) for p in parts]
     class_prob = np.concatenate([f[0] for f in fused])
     azimuth = np.concatenate([f[1] for f in fused])
     pred_class = names[class_prob.argmax(1)]
@@ -224,3 +230,23 @@ def check_submission(submission: pd.DataFrame, sample: pd.DataFrame, names) -> d
         "azimuth_values": set(submission["azimuth"]).issubset(
             set(int(a) for a in AZIMUTHS)),
     }
+
+
+def balanced_assignment(class_prob: np.ndarray, iterations: int = 100) -> np.ndarray:
+    """예측 클래스 개수를 균등 주변분포에 맞춘다(Sinkhorn).
+
+    대회 공지가 test의 클래스·각도 균형을 명시하므로 주변분포는 자유 파라미터가 아니다.
+    test 라벨·오디오를 보지 않고 우리 예측만 재배분하며, 모델 순전파가 없으니 MMAC도 그대로다.
+
+    필요한 이유: 로컬 OOF에서는 예측 개수 편차가 68(클래스당 1,500 기준)로 이미 균형에
+    가까운데, test 제출에서는 편차가 121(클래스당 625 기준)로 상대편차가 3배다.
+    macro-F1은 이 치우침에 특히 약하다. 로컬에 같은 치우침을 주입하면 joint가
+    0.87460 -> 0.84904로 떨어지고, 균형 배정이 0.87512로 되돌린다.
+    """
+    scaled = np.asarray(class_prob, dtype=np.float64).copy()
+    rows, columns = scaled.shape
+    target = rows / columns
+    for _ in range(iterations):
+        scaled /= scaled.sum(1, keepdims=True)
+        scaled *= target / scaled.sum(0, keepdims=True)
+    return scaled

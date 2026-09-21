@@ -39,8 +39,9 @@ def member_model(name: str):
     if spec["kind"] == "direction":
         model = X.build_direction_model(
             spec["channels"], spec.get("arch", "gap"), spec.get("freq_keep", 1),
-            5 + bool(spec["aug"].get("linear_ild")) + bool(spec["aug"].get("gcc_phat")))
+            X.direction_in_channels(spec), spec.get("time_stride", 16))
         head, mono = "azimuth", False
+        shape = (X.direction_in_channels(spec),) + shape[1:]
     else:
         mono = spec.get("mono", False) or spec["kind"] in ("student", "student_mt")
         if mono:
@@ -61,7 +62,8 @@ def member_model(name: str):
     if not path.exists():
         raise SystemExit(f"전량 가중치가 없다: {path}")
     model.load_state_dict(torch.load(path, map_location=T.DEVICE, weights_only=True))
-    return model.to(T.DEVICE).eval(), config, head, mono, mmac
+    return (model.to(T.DEVICE).eval(), config, head, mono, mmac,
+            spec.get("feature_variant"))
 
 
 def predict(model, loader, head, mono, tta):
@@ -107,28 +109,37 @@ def main():
 
     loaders = {}
 
-    def loader_for(config):
-        if config not in loaders:
-            loaders[config] = DataLoader(
-                engine.make_dataset(test, T.test_audio, False,
-                                    engine.resolve_config(config)[0], "test"),
-                shuffle=False, **engine.LOADER_OPTS)
-        return loaders[config]
+    def loader_for(config, feature_variant=None):
+        # D1 변종은 캐시 키에 안 들어가므로 test 캐시를 쓰면 안 된다(§4.2).
+        # 같은 config라도 변종이 다르면 다른 loader다.
+        key = (config, feature_variant)
+        if key not in loaders:
+            if feature_variant:
+                loaders[key] = X.plain_loader(test, T.test_audio, None, config,
+                                              feature_variant=feature_variant)
+            else:
+                loaders[key] = DataLoader(
+                    engine.make_dataset(test, T.test_audio, False,
+                                        engine.resolve_config(config)[0], "test"),
+                    shuffle=False, **engine.LOADER_OPTS)
+        return loaders[key]
 
     total = 0.0
     class_probs, direction_probs = [], []
     for name in args.class_member:
-        model, config, head, mono, mmac = member_model(name)
+        model, config, head, mono, mmac, variant = member_model(name)
         passes = 2 if args.class_tta else 1
         total += mmac * passes
         print(f"  클래스 {name:24s} {mmac:7.4f} x{passes} MMAC")
-        class_probs.append(predict(model, loader_for(config), head, mono, args.class_tta))
+        class_probs.append(predict(model, loader_for(config, variant), head, mono,
+                                   args.class_tta))
     for name in args.direction:
-        model, config, head, mono, mmac = member_model(name)
+        model, config, head, mono, mmac, variant = member_model(name)
         passes = 2 if args.direction_tta else 1
         total += mmac * passes
-        print(f"  방향   {name:24s} {mmac:7.4f} x{passes} MMAC")
-        direction_probs.append(predict(model, loader_for(config), head, mono,
+        label = f"{name} [{variant}]" if variant else name
+        print(f"  방향   {label:24s} {mmac:7.4f} x{passes} MMAC")
+        direction_probs.append(predict(model, loader_for(config, variant), head, mono,
                                        args.direction_tta))
     print(f"추론 연산량 합계 {total:.4f} MMAC")
     if total >= 100.0:

@@ -451,8 +451,10 @@ class WaveAugmentDataset(engine.AudioDataset):
                  warp_prob=0.0, warp_range=(0.9, 1.1),
                  mask_time=0, mask_freq=0, mask_count=1,
                  dfr_prob=0.0, dfr_rt60=(0.15, 0.55), dfr_drr=(3.0, 15.0),
-                 two_view=False, **kwargs):
+                 two_view=False, feature_variant=None, **kwargs):
         super().__init__(*args, **kwargs)
+        # D1(계획서 §8). None이면 기존 extractor를 그대로 쓴다.
+        self.feature_variant = feature_variant
         self.noise_prob = float(noise_prob)
         self.snr_range = snr_range
         self.eq_prob = float(eq_prob)
@@ -486,6 +488,18 @@ class WaveAugmentDataset(engine.AudioDataset):
             self.cells = {k: np.asarray(v) for k, v in groups.items()}
         self.two_view = bool(two_view)
 
+
+    def _extract(self, waveform, target_rate):
+        """D1 변종이면 r80_features를 쓴다. 기본은 기존 extractor와 완전히 같다.
+
+        여기를 거치지 않는 특징 추출 경로가 남으면 d1b는 shape가 같아서
+        **잘못된 채널로도 조용히 학습된다**. 그래서 추출은 이 한 곳으로만 한다.
+        """
+        if self.feature_variant is None:
+            return T.extract_spatial_features(waveform, target_rate, self.feature_config)
+        import r80_features as R
+        return R.extract_r80_features(waveform, target_rate, self.feature_config,
+                                      self.feature_variant)
 
     def _interferer(self, exclude_index):
         """fit 분할 안에서만 다른 클립 하나를 뽑는다. 검증 오디오는 절대 쓰지 않는다."""
@@ -530,7 +544,7 @@ class WaveAugmentDataset(engine.AudioDataset):
             waveform = torch.flip(waveform, dims=[0])
         # 약한 시야(weak view): 크롭·좌우반전까지만 반영한 깨끗한 입력.
         # 평균 선생이 여기에 대해 낸 분포를 강한 시야의 목표로 쓴다.
-        weak = (T.extract_spatial_features(waveform, target_rate, self.feature_config)
+        weak = (self._extract(waveform, target_rate)
                 if (self.augment and self.two_view) else None)
         if self.augment and self.hrtf_prob and random.random() < self.hrtf_prob:
             # 좌우반전 뒤의 유효 방위각을 쓴다. swap이면 부호가 뒤집힌 상태다.
@@ -545,7 +559,7 @@ class WaveAugmentDataset(engine.AudioDataset):
                                         *self.interf_snr, diffuse=self.interf_diffuse)
         if self.augment and self.noise_prob and random.random() < self.noise_prob:
             waveform = colored_stereo_noise(waveform, *self.snr_range)
-        features = T.extract_spatial_features(waveform, target_rate, self.feature_config)
+        features = self._extract(waveform, target_rate)
         if self.augment and self.eq_prob and random.random() < self.eq_prob:
             # 좌우 로그멜에 동일한 곡선을 더한다. ILD·cos/sin IPD 채널은 건드리지 않는다.
             curve = common_eq_curve(features.shape[-2], self.eq_depth_db)
@@ -662,13 +676,27 @@ class DirectionAttnCNN(torch.nn.Module):
     **방향 모델만 단순 평균으로 남아 있었다.**
     """
 
-    def __init__(self, input_channels, channels, freq_keep=4, dropout=0.15, se=False):
+    def __init__(self, input_channels, channels, freq_keep=4, dropout=0.15, se=False,
+                 time_stride=16):
         super().__init__()
         block = SEDepthwiseBlock if se else T.DepthwiseSeparableBlock
+        # D2: 시간 해상도만 바꾼다. stem (2,2) + 블록의 (2,2) 세 번 = 총 stride 16이고
+        # hop 320(20ms)·101프레임이 약 7프레임(≈320ms 간격)으로 줄어든다.
+        # 마지막 시간 stride만 2->1로 두면 13프레임(≈160ms)이 된다. 주파수 stride는
+        # 16으로 유지해 주파수 해상도와 연산량 배분을 그대로 둔다(수용영역과는 별개다).
+        # T.DEFAULT_STRIDES는 보존 runtime이므로 전역 수정하지 않고 사본만 바꾼다.
+        strides = tuple(T.DEFAULT_STRIDES)
+        if time_stride == 8:
+            strides = strides[:6] + ((2, 1),) + strides[7:]
+        elif time_stride == 4:
+            strides = strides[:4] + ((2, 1),) + strides[5:6] + ((2, 1),) + strides[7:]
+        elif time_stride != 16:
+            raise ValueError(f"지원하지 않는 time_stride: {time_stride}")
+        self.time_stride = time_stride
         self.stem = T.ConvNormActivation(input_channels, channels[0], 3, (2, 2))
         self.blocks = torch.nn.Sequential(*[
             block(i, o, st)
-            for i, o, st in zip(channels[:-1], channels[1:], T.DEFAULT_STRIDES)])
+            for i, o, st in zip(channels[:-1], channels[1:], strides)])
         self.attention = torch.nn.Conv2d(channels[-1], 1, 1)
         self.freq_pool = torch.nn.AdaptiveAvgPool2d((freq_keep, 1))
         self.dropout = torch.nn.Dropout(dropout)
@@ -858,14 +886,16 @@ class RollDataset(torch.utils.data.Dataset):
         return item
 
 
-def augmented_loader(frame, seed, *, roll=False, config_name="v4", **augment):
+def augmented_loader(frame, seed, *, roll=False, config_name="v4",
+                     feature_variant=None, **augment):
     """augment는 WaveAugmentDataset이 그대로 받는다(noise_prob, reverb_prob, eq_prob 등).
 
     config_name으로 특징 해상도를 바꾼다. 예: "v4+mel96"은 mel 96칸·hop 240으로
     주파수를 1.5배 세밀하게, 시간을 1.5배 성기게 만든다(격자 크기는 같다).
     """
     config, _ = engine.resolve_config(config_name)
-    dataset = WaveAugmentDataset(frame, T.train_audio, True, config, **augment)
+    dataset = WaveAugmentDataset(frame, T.train_audio, True, config,
+                                 feature_variant=feature_variant, **augment)
     if roll:
         dataset = RollDataset(dataset)
     generator = torch.Generator()
@@ -874,12 +904,18 @@ def augmented_loader(frame, seed, *, roll=False, config_name="v4", **augment):
 
 
 def plain_loader(frame, audio_dir, split, config_name="v4", linear_ild=False,
-                 gcc_phat=False):
+                 gcc_phat=False, feature_variant=None):
     config, _ = engine.resolve_config(config_name)
-    if linear_ild or gcc_phat:
+    if linear_ild or gcc_phat or feature_variant:
         # 추가 채널은 증강이 아니라 입력 정의이므로 추론에도 똑같이 붙어야 한다.
+        #
+        # D1 변종은 반드시 이 경로로 온다. `engine.make_dataset(..., split)`의 캐시 키는
+        # 특징 **설정**만 해시하고 extractor 종류를 모른다. 그래서 split을 주면
+        # d1b가 **조용히 기존 5채널 캐시를 읽는다** — shape가 같아 오류도 안 난다.
+        # 캐시를 쓰지 않고 WAV에서 직접 뽑는다.
         dataset = WaveAugmentDataset(frame, audio_dir, False, config,
-                                     linear_ild=linear_ild, gcc_phat=gcc_phat)
+                                     linear_ild=linear_ild, gcc_phat=gcc_phat,
+                                     feature_variant=feature_variant)
     else:
         dataset = engine.make_dataset(frame, audio_dir, False, config, split)
     return DataLoader(dataset, shuffle=False, **engine.LOADER_OPTS)
@@ -1227,17 +1263,35 @@ class DirectionFramePool(torch.nn.Module):
         return self.sound_head(pooled), azimuth
 
 
-def build_direction_model(channels, arch="gap", freq_keep=1, in_channels=5):
+def direction_in_channels(spec):
+    """방향 모델의 실제 입력 채널 수. spec 하나에서 복원한다(§4.2)."""
+    variant = spec.get("feature_variant")
+    if variant:
+        import r80_features as R
+        base = R.VARIANTS[variant]["n_channels"]
+    else:
+        base = 5
+    aug = spec.get("aug", {})
+    return base + bool(aug.get("linear_ild")) + bool(aug.get("gcc_phat"))
+
+
+def build_direction_model(channels, arch="gap", freq_keep=1, in_channels=5,
+                          time_stride=16):
     """방향 전용 모델을 만든다.
 
     gap    : 기존 SpatialCNN (주파수·시간 전역 평균)
     attn   : 시간 어텐션 + 주파수 밴드 보존
     attnse : attn에 SE 채널 어텐션 추가
+
+    time_stride는 attn 계열에서만 쓴다(D2). 기본 16은 기존 동작과 같다.
     """
     if arch == "attn":
-        return DirectionAttnCNN(in_channels, channels, freq_keep)
+        return DirectionAttnCNN(in_channels, channels, freq_keep, time_stride=time_stride)
     if arch == "attnse":
-        return DirectionAttnCNN(in_channels, channels, freq_keep, se=True)
+        return DirectionAttnCNN(in_channels, channels, freq_keep, se=True,
+                                time_stride=time_stride)
+    if time_stride != 16:
+        raise ValueError(f"time_stride는 attn 계열에서만 지원한다: arch={arch}")
     if arch == "frame":
         return DirectionFramePool(channels, freq_keep, in_channels=in_channels)
     return engine.SpatialCNN(in_channels, channels, freq_keep, None)
@@ -1245,7 +1299,8 @@ def build_direction_model(channels, arch="gap", freq_keep=1, in_channels=5):
 
 def train_direction(fit_frame, seed, epochs, log, label, channels,
                     config_name="v4", azimuth_loss="soft", arch="gap", freq_keep=1,
-                    sym_weight=0.0, ema=0.0, **aug):
+                    sym_weight=0.0, ema=0.0, time_stride=16, feature_variant=None,
+                    **aug):
     """sym_weight > 0이면 좌우 대칭을 **학습 안에서** 강제한다.
 
     좌우반전 TTA(순전파 2회)는 저장된 `direction_attn`에 걸기만 해도 ±5°를
@@ -1257,12 +1312,15 @@ def train_direction(fit_frame, seed, epochs, log, label, channels,
     기존 학습도 반전 증강을 쓰지만 그것은 분포 수준이고, 여기서는 **표본마다** 두 예측이
     서로 맞도록 묶는다.
     """
-    in_channels = 5 + bool(aug.get("linear_ild")) + bool(aug.get("gcc_phat"))
+    in_channels = direction_in_channels(
+        {"feature_variant": feature_variant, "aug": aug})
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    model = build_direction_model(channels, arch, freq_keep, in_channels).to(T.DEVICE)
-    loader, generator = augmented_loader(fit_frame, seed, config_name=config_name, **aug)
+    model = build_direction_model(channels, arch, freq_keep, in_channels,
+                                  time_stride).to(T.DEVICE)
+    loader, generator = augmented_loader(fit_frame, seed, config_name=config_name,
+                                         feature_variant=feature_variant, **aug)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
     if azimuth_loss == "tolerance":
@@ -1768,6 +1826,7 @@ def train_v4up(fit_frame, seed, epochs, log, label, **aug):
 # 실험 정의
 # -----------------------------------------------------------------------------
 SLIM95 = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
+SLIM94 = tuple(int(round(c * 0.94)) for c in T.DEFAULT_CHANNELS)
 # 프레임별 판정 모델은 시간축을 끝까지 줄이지 않아 같은 폭에서 더 비싸다.
 SLIM82 = tuple(int(round(c * 0.82)) for c in T.DEFAULT_CHANNELS)
 # GCC-PHAT가 방위각을 직접 주면 방향 분기를 줄여 예산을 클래스로 옮길 수 있다.
@@ -2205,6 +2264,58 @@ EXPERIMENTS = {
                                channels=tuple(int(round(c * 0.80)) for c in T.DEFAULT_CHANNELS),
                                config_name="v4+mel128", arch="attn", freq_keep=4,
                                aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0))),
+    # ------------------------------------------------------------------
+    # D2: 시간 해상도. 계획서 §7.
+    # 현재 stem(2,2) + 블록 (2,2) 3회 = 총 stride 16이라 hop320(20ms)·101프레임이
+    # 약 7프레임(출력 간격 ≈320ms)으로 줄어든다. 마지막 시간 stride만 2->1로 두면
+    # 13프레임(≈160ms)이 된다. 짧은 knock의 유효 구간 보존이 가설이다.
+    # (수용영역 크기와는 구분한다. 바뀌는 것은 출력 시간 간격이다.)
+    #
+    # 폭 0.94는 Conv2d/Linear 기준 <100 MMAC 안에서 이 격자의 최대 폭이다
+    # (c27 클래스쌍 69.348768 + stride8 방향 29.969400 = 99.318168).
+    # 대조군은 **같은 폭 0.94의 stride16**이다. 폭과 stride를 함께 바꾸면
+    # 두 요소가 섞이므로, stride 효과를 분리하려면 동일폭 대조가 필요하다.
+    # 입력·loss·freq_keep=4·attention·96ep·증강은 direction_attn과 같게 고정한다.
+    # ------------------------------------------------------------------
+    "r80_d2_t16_control": dict(kind="direction", epochs=96, channels=SLIM94,
+                               config_name="v4+mel128", arch="attn", freq_keep=4,
+                               time_stride=16,
+                               aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0))),
+    "r80_d2_t8": dict(kind="direction", epochs=96, channels=SLIM94,
+                      config_name="v4+mel128", arch="attn", freq_keep=4,
+                      time_stride=8,
+                      aug=dict(roll=True, noise_prob=0.5, snr_range=(10.0, 30.0))),
+    # T0-4 (계획서 §6.4): direction_attn_w80의 깊은 복사에서 epochs만 288로 바꾼다.
+    # 근거는 T0-1의 확인된 Public 0.77036(c27 0.76890 대비 +0.00146)이다 — 방향
+    # 학습 일정 96->288ep가 Public에서 실제로 작동했고, label이 c27과 동일했으므로
+    # 그 이득은 방향 분기에서 나왔다. w80 TTA는 같은 폭에서 로컬 +0.002721
+    # (95% [+0.0016, +0.0038])이다. 두 요소를 결합하되 **효과가 독립이라고 가정하지 않는다**.
+    # cosine T_max=epochs도 함께 바뀌므로 "학습 일정" 비교다(순수 epoch 효과가 아니다).
+    "direction_attn_w80_288ep": dict(kind="direction", epochs=288,
+                                     channels=tuple(int(round(c * 0.80))
+                                                    for c in T.DEFAULT_CHANNELS),
+                                     config_name="v4+mel128", arch="attn", freq_keep=4,
+                                     aug=dict(roll=True, noise_prob=0.5,
+                                              snr_range=(10.0, 30.0))),
+    # ------------------------------------------------------------------
+    # D1: 위상 신뢰도 입력 (계획서 §8). 구조·폭0.95·stride16·96ep·증강을 c27의
+    # direction_attn과 **완전히 같게** 두고 입력 채널 의미만 바꾼다.
+    # 기존 cos/sin IPD는 |C|로 나눠 길이가 항상 1이라, 위상이 무너진 대역과
+    # 또렷한 대역이 구별되지 않는다. 좌우 에너지 기하평균으로 나누면 길이가
+    # 대역 내 복소 일관성 rho가 된다. rho는 SNR도 직접음 정답도 아니다.
+    # d1b -> d1a 순. d1b는 shape가 기존과 같아 잘못 연결해도 돌아가므로
+    # r80_features.verify_against_baseline과 plain_loader의 캐시 우회로 막는다.
+    # ------------------------------------------------------------------
+    "r80_d1b_weighted_phase": dict(kind="direction", epochs=96, channels=SLIM95,
+                                   config_name="v4+mel128", arch="attn", freq_keep=4,
+                                   feature_variant="d1b",
+                                   aug=dict(roll=True, noise_prob=0.5,
+                                            snr_range=(10.0, 30.0))),
+    "r80_d1a_coherence": dict(kind="direction", epochs=96, channels=SLIM95,
+                              config_name="v4+mel128", arch="attn", freq_keep=4,
+                              feature_variant="d1a",
+                              aug=dict(roll=True, noise_prob=0.5,
+                                       snr_range=(10.0, 30.0))),
     # 같은 대칭을 학습 안에서 강제해 추론 1회로 TTA 이득을 가져올 수 있는지.
     "direction_sym": dict(kind="direction", epochs=96, channels=SLIM95, sym_weight=1.0,
                           config_name="v4+mel128", arch="attn", freq_keep=4,
@@ -2279,11 +2390,15 @@ def run_experiment(name: str, folds_to_run):
                                     arch=spec.get("arch", "gap"),
                                     freq_keep=spec.get("freq_keep", 1),
                                     sym_weight=spec.get("sym_weight", 0.0),
-                                    ema=spec.get("ema", 0.0), **spec["aug"])
+                                    ema=spec.get("ema", 0.0),
+                                    time_stride=spec.get("time_stride", 16),
+                                    feature_variant=spec.get("feature_variant"),
+                                    **spec["aug"])
             preds = {"az_prob": engine.predict(
                 model, plain_loader(val, T.train_audio, "train", cfg,
                                     spec["aug"].get("linear_ild", False),
-                                    spec["aug"].get("gcc_phat", False)), False)[1]}
+                                    spec["aug"].get("gcc_phat", False),
+                                    spec.get("feature_variant")), False)[1]}
         elif kind == "direction_mt":
             cfg = spec.get("config_name", "v4")
             model = train_direction_mt(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
@@ -2417,7 +2532,10 @@ def run_full(name: str):
                                 arch=spec.get("arch", "gap"),
                                 freq_keep=spec.get("freq_keep", 1),
                                 sym_weight=spec.get("sym_weight", 0.0),
-                                ema=spec.get("ema", 0.0), **spec["aug"])
+                                ema=spec.get("ema", 0.0),
+                                time_stride=spec.get("time_stride", 16),
+                                feature_variant=spec.get("feature_variant"),
+                                **spec["aug"])
     elif kind == "direction_mt":
         model = train_direction_mt(frame, seed, spec["epochs"], log, f"{name}-full",
                                    spec["channels"], config_name=spec.get("config_name", "v4"),

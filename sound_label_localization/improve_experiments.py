@@ -2316,6 +2316,15 @@ EXPERIMENTS = {
                               feature_variant="d1a",
                               aug=dict(roll=True, noise_prob=0.5,
                                        snr_range=(10.0, 30.0))),
+    # 학습 일정 연장 2단계. c27 -> T0-1(96->288ep)이 Public +0.00146으로 **유일하게
+    # 확인된 방향 축**이라 같은 축이 더 가는지 본다. 추론 비용은 0이다(모델 크기 동일).
+    # 로그선형이면 288->576은 96->288보다 작은 이득이어야 하고, 과적합이면 음수다.
+    # c33에서 클래스 48->192ep가 크게 실패했으므로 "길면 좋다"의 일반화는 아니다.
+    # cosine T_max도 함께 바뀌므로 순수 epoch 효과가 아니라 학습 일정 비교다.
+    "direction_attn_576ep": dict(kind="direction", epochs=576, channels=SLIM95,
+                                 config_name="v4+mel128", arch="attn", freq_keep=4,
+                                 aug=dict(roll=True, noise_prob=0.5,
+                                          snr_range=(10.0, 30.0))),
     # 같은 대칭을 학습 안에서 강제해 추론 1회로 TTA 이득을 가져올 수 있는지.
     "direction_sym": dict(kind="direction", epochs=96, channels=SLIM95, sym_weight=1.0,
                           config_name="v4+mel128", arch="attn", freq_keep=4,

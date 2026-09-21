@@ -2325,6 +2325,13 @@ EXPERIMENTS = {
                                  config_name="v4+mel128", arch="attn", freq_keep=4,
                                  aug=dict(roll=True, noise_prob=0.5,
                                           snr_range=(10.0, 30.0))),
+    # 학습 일정 연장 3단계. 96->288 +0.003070, 288->576 +0.002714로 아직 포화가
+    # 안 보여 어디서 꺾이는지 본다. 이것도 추론 비용 0이다.
+    # 음수가 나오면 576이 정점이라는 뜻이고, 그 자체가 필요한 정보다.
+    "direction_attn_1152ep": dict(kind="direction", epochs=1152, channels=SLIM95,
+                                  config_name="v4+mel128", arch="attn", freq_keep=4,
+                                  aug=dict(roll=True, noise_prob=0.5,
+                                           snr_range=(10.0, 30.0))),
     # 같은 대칭을 학습 안에서 강제해 추론 1회로 TTA 이득을 가져올 수 있는지.
     "direction_sym": dict(kind="direction", epochs=96, channels=SLIM95, sym_weight=1.0,
                           config_name="v4+mel128", arch="attn", freq_keep=4,

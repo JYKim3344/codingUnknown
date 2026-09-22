@@ -1,0 +1,13 @@
+종류,방향,joint,종류정확도,방향5,연산량,v9대비
+b_roll_ep96,dir5 + dir_roll,0.8804,90.96,93.8,90.79,0.0469
+b_roll_ep96,dir_roll + dir_mask2,0.8797,90.96,93.5,90.79,0.0461
+b_roll_ep96,dir5 + dir_mask2,0.8797,90.96,93.3,90.79,0.0461
+b_roll_ep96,dir_roll + dir_stat,0.8795,90.96,93.8,90.8,0.046
+b_roll_ep96,dir_s16 + dir_roll,0.8794,90.96,93.5,90.79,0.0459
+b_roll_ep96,dir_roll + dir_seed3,0.8794,90.96,93.7,90.79,0.0459
+b_roll_ep96,dir_gcc + dir_roll,0.8793,90.96,93.5,91.67,0.0458
+b_roll_ep96,dir_roll + dir_swa,0.8793,90.96,93.5,90.79,0.0457
+b_roll_ep96,dir5 + dir_gcc,0.8791,90.96,93.2,91.67,0.0455
+b_roll_ep96,dir_s16 + dir_seed3,0.879,90.96,92.9,90.79,0.0455
+b_roll_ep96,dir_mask2 + dir_seed3,0.8789,90.96,93.2,90.79,0.0453
+b_roll_ep96,dir_stat + dir_seed3,0.8783,90.96,93.1,90.8,0.0447

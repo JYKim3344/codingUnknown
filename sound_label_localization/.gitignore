@@ -40,3 +40,26 @@ work/out/cache/
 
 # 제출에 쓴 가중치는 보관한다 (수상 시 재현 의무). 전부 합쳐 14MB
 !work/out/*_full_model.pt
+
+# 9/22 추가: v11 이후 제출본·재현 가중치·결과표
+!work/out/v11_submission.csv
+!work/out/v12_submission.csv
+!work/out/c8r_submission.csv
+!work/out/c9_submission.csv
+!work/out/h1_submission.csv
+!work/out/h1_*_submission.csv
+!work/out/bb_results.csv
+!work/out/goal_results.csv
+!work/out/goal2_results.csv
+!work/out/goal3_results.csv
+!work/out/oof_v8_v9.csv
+!work/out/c8/
+work/out/c8/*
+!work/out/c8/*_full_model.pt
+!work/out/c8/oof_report.csv
+!work/out/azloss/
+work/out/azloss/*
+!work/out/azloss/results*.csv
+!work/out/grid_dir/
+work/out/grid_dir/*
+!work/out/grid_dir/results.csv

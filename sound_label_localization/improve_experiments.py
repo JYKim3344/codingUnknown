@@ -622,6 +622,38 @@ class SEDepthwiseBlock(torch.nn.Module):
         return out + inputs if self.use_residual else out
 
 
+class MonoClassAttentionTCN(B.MonoTCN):
+    """학생의 시간 가중치를 클래스마다 분리한다. 본체와 초기 함수는 보존한다."""
+
+    def __init__(self, hand_dim=0, **kwargs):
+        if hand_dim:
+            raise ValueError("클래스별 attention 후보는 수제 특징을 사용하지 않는다")
+        super().__init__(hand_dim=0, **kwargs)
+        attention, classify = self.attention, self.classify
+        # 반복된 초기 가중치는 기존 head와 같은 함수를 만든다. 새 층 생성 때문에
+        # 나머지 학습의 난수열까지 바뀌지 않도록 CPU 난수 상태를 복원한다.
+        rng = torch.get_rng_state()
+        self.attention = torch.nn.Conv2d(attention.in_channels, classify.out_features, 1)
+        self.classify = torch.nn.Conv2d(classify.in_features, classify.out_features, 1)
+        torch.set_rng_state(rng)
+        with torch.no_grad():
+            self.attention.weight.copy_(attention.weight.repeat(classify.out_features, 1, 1, 1))
+            self.attention.bias.copy_(attention.bias.repeat(classify.out_features))
+            self.classify.weight.copy_(classify.weight[:, :, None, None])
+            self.classify.bias.copy_(classify.bias)
+
+    def forward(self, x, hand=None):
+        h = self.squeeze(self.blocks(self.stem(x)))
+        for layer in self.temporal:
+            h = h + layer(h)
+        weights = self.attention(h).softmax(dim=-1)
+        # 기존 pooled-feature dropout처럼 표본·특징마다 하나의 mask를 사용한다.
+        # 모든 시간과 클래스에 같은 mask를 적용하므로 dropout 정책은 유지된다.
+        mask = self.dropout(torch.ones_like(h[:, :, :1, :1]))
+        frame_logits = self.classify(h * mask)
+        return (weights * frame_logits).sum(dim=-1).flatten(1)
+
+
 class MonoSETCN(torch.nn.Module):
     """학생 B(MonoTCN)와 같은 구조에 SE 채널 어텐션만 추가한다.
 
@@ -887,7 +919,7 @@ class RollDataset(torch.utils.data.Dataset):
 
 
 def augmented_loader(frame, seed, *, roll=False, config_name="v4",
-                     feature_variant=None, **augment):
+                     feature_variant=None, batch_size=None, **augment):
     """augment는 WaveAugmentDataset이 그대로 받는다(noise_prob, reverb_prob, eq_prob 등).
 
     config_name으로 특징 해상도를 바꾼다. 예: "v4+mel96"은 mel 96칸·hop 240으로
@@ -900,7 +932,16 @@ def augmented_loader(frame, seed, *, roll=False, config_name="v4",
         dataset = RollDataset(dataset)
     generator = torch.Generator()
     generator.manual_seed(seed)
-    return DataLoader(dataset, shuffle=True, generator=generator, **engine.LOADER_OPTS), generator
+    return DataLoader(dataset, shuffle=True, generator=generator,
+                      **loader_opts(batch_size)), generator
+
+
+def loader_opts(batch_size=None):
+    """batch_size만 바꾼 LOADER_OPTS 사본. None이면 기존 설정 그대로다."""
+    opts = dict(engine.LOADER_OPTS)
+    if batch_size is not None:
+        opts["batch_size"] = int(batch_size)
+    return opts
 
 
 def plain_loader(frame, audio_dir, split, config_name="v4", linear_ild=False,
@@ -1113,10 +1154,25 @@ def _predict_probs(model, loader):
     return np.concatenate(out)
 
 
+def student_features(features, mono_mode="logmean", dynamic_range_db=80.0):
+    """좌우 로그멜 평균 또는 좌우 전력 평균의 로그를 학생 입력으로 만든다.
+
+    특징 x=2*dB/range+1에서 공통 기준 에너지는 소거된다. 수치적으로 안정적인
+    logsumexp를 쓰며, 이미 바닥값으로 잘린 멜 에너지의 산술평균에 해당한다.
+    """
+    if mono_mode == "logmean":
+        return B.to_mono(features)
+    if mono_mode == "power":
+        scale = float(dynamic_range_db) * math.log(10.0) / 20.0
+        return (torch.logsumexp(features[:, :2] * scale, dim=1, keepdim=True)
+                - math.log(2.0)) / scale
+    raise ValueError(f"지원하지 않는 mono_mode: {mono_mode}")
+
+
 def train_student(teachers, fit_frame, seed, epochs, log, label,
                   stereo_teachers=(), mixup_alpha=0.0,
                   dropout=0.2, weight_decay=1e-4, config_name="v4", se=False,
-                  teacher_probs=None, **aug):
+                  teacher_probs=None, mono_mode="logmean", class_attention=False, **aug):
     """v9 학생 B와 같은 증류 설정. 다른 점은 학습 입력 증강과 선생 구성뿐이다."""
     B.configure(use_hand=False)
     hand = torch.zeros(len(fit_frame), 0, device=T.DEVICE)
@@ -1141,7 +1197,8 @@ def train_student(teachers, fit_frame, seed, epochs, log, label,
         student = MonoSETCN(shape, dropout=dropout).to(T.DEVICE)
     else:
         with mono_input_shape(shape):
-            student = B.MonoTCN(0, dropout=dropout).to(T.DEVICE)
+            factory = MonoClassAttentionTCN if class_attention else B.MonoTCN
+            student = factory(0, dropout=dropout).to(T.DEVICE)
     loader, generator = augmented_loader(fit_frame, seed, config_name=config_name, **aug)
     optimizer = torch.optim.AdamW(student.parameters(), lr=1.5e-3, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
@@ -1150,7 +1207,7 @@ def train_student(teachers, fit_frame, seed, epochs, log, label,
         student.train()
         total, count = 0.0, 0
         for batch in loader:
-            x = B.to_mono(batch["features"].to(T.DEVICE, non_blocking=True))
+            x = student_features(batch["features"].to(T.DEVICE, non_blocking=True), mono_mode)
             y = batch["class_idx"].to(T.DEVICE, non_blocking=True)
             rows = torch.as_tensor([fit_row[str(i)] for i in batch["id"]], device=T.DEVICE)
             if mixup_alpha > 0.0:
@@ -1183,7 +1240,15 @@ def train_student(teachers, fit_frame, seed, epochs, log, label,
     return student
 
 
-def predict_student(student, frame, audio_dir, split, config_name="v4"):
+def predict_student(student, frame, audio_dir, split, config_name="v4", mono_mode="logmean"):
+    if mono_mode != "logmean":
+        student.eval()
+        predictions = []
+        with torch.inference_mode():
+            for batch in plain_loader(frame, audio_dir, split, config_name):
+                inputs = student_features(batch["features"].to(T.DEVICE), mono_mode)
+                predictions.append(student(inputs).softmax(-1).cpu().numpy())
+        return np.concatenate(predictions)
     hand = torch.zeros(len(frame), 0, device=T.DEVICE)
     row_of = {i: n for n, i in enumerate(frame["id"].astype(str))}
     return B.predict(student, plain_loader(frame, audio_dir, split, config_name), hand, row_of)
@@ -1218,6 +1283,28 @@ class ToleranceHitLoss(torch.nn.Module):
             loss = loss + weight * -torch.log(inside).mean()
         return loss
 
+
+
+class SoftExpectedHitLoss(torch.nn.Module):
+    """soft CE - λ × 채점식 기대 적중. 팀원 h1(Public 0.77660)의 `s12_hit`와 같은 식이다.
+
+    기대 적중 = Σ_a P(a) · (|a - 정답| <= δ 인 δ∈{5,10,20}의 개수) / 3.
+    ToleranceHitLoss(δ별 -log 합)와 달리 **선형**이며 soft CE에 빼서 더한다.
+    원본: origin/SON `work/try_azloss.py` make_loss (λ=HIT_WEIGHT, hit=C.TOLERANCE/3).
+    """
+
+    def __init__(self, azimuths, sigma=1.2, hit_weight=1.0, tolerances=(5.0, 10.0, 20.0)):
+        super().__init__()
+        self.soft = T.SoftAzimuthCELoss(azimuths=azimuths, sigma=sigma)
+        grid = torch.tensor(azimuths, dtype=torch.float32)
+        hit = torch.stack([(grid[:, None] - grid[None, :]).abs() <= tol
+                           for tol in tolerances]).float().sum(0) / len(tolerances)
+        self.register_buffer("hit", hit)
+        self.hit_weight = float(hit_weight)
+
+    def forward(self, logits, targets):
+        expected = (torch.softmax(logits, dim=-1) * self.hit[targets]).sum(-1).mean()
+        return self.soft(logits, targets) - self.hit_weight * expected
 
 
 class DirectionFramePool(torch.nn.Module):
@@ -1276,7 +1363,7 @@ def direction_in_channels(spec):
 
 
 def build_direction_model(channels, arch="gap", freq_keep=1, in_channels=5,
-                          time_stride=16):
+                          time_stride=16, dropout=0.15):
     """방향 전용 모델을 만든다.
 
     gap    : 기존 SpatialCNN (주파수·시간 전역 평균)
@@ -1286,10 +1373,13 @@ def build_direction_model(channels, arch="gap", freq_keep=1, in_channels=5,
     time_stride는 attn 계열에서만 쓴다(D2). 기본 16은 기존 동작과 같다.
     """
     if arch == "attn":
-        return DirectionAttnCNN(in_channels, channels, freq_keep, time_stride=time_stride)
-    if arch == "attnse":
-        return DirectionAttnCNN(in_channels, channels, freq_keep, se=True,
+        return DirectionAttnCNN(in_channels, channels, freq_keep, dropout=dropout,
                                 time_stride=time_stride)
+    if arch == "attnse":
+        return DirectionAttnCNN(in_channels, channels, freq_keep, dropout=dropout,
+                                se=True, time_stride=time_stride)
+    if dropout != 0.15:
+        raise ValueError(f"dropout은 attn 계열에서만 지원한다: arch={arch}")
     if time_stride != 16:
         raise ValueError(f"time_stride는 attn 계열에서만 지원한다: arch={arch}")
     if arch == "frame":
@@ -1300,6 +1390,9 @@ def build_direction_model(channels, arch="gap", freq_keep=1, in_channels=5,
 def train_direction(fit_frame, seed, epochs, log, label, channels,
                     config_name="v4", azimuth_loss="soft", arch="gap", freq_keep=1,
                     sym_weight=0.0, ema=0.0, time_stride=16, feature_variant=None,
+                    checkpoint_path=None, checkpoint_interval=8,
+                    lr=1.5e-3, weight_decay=1e-4, eta_min=1e-5, clip_norm=5.0,
+                    soft_sigma=1.2, dropout=0.15, batch_size=None, hit_weight=1.0,
                     **aug):
     """sym_weight > 0이면 좌우 대칭을 **학습 안에서** 강제한다.
 
@@ -1318,23 +1411,50 @@ def train_direction(fit_frame, seed, epochs, log, label, channels,
     np.random.seed(seed)
     random.seed(seed)
     model = build_direction_model(channels, arch, freq_keep, in_channels,
-                                  time_stride).to(T.DEVICE)
+                                  time_stride, dropout).to(T.DEVICE)
     loader, generator = augmented_loader(fit_frame, seed, config_name=config_name,
-                                         feature_variant=feature_variant, **aug)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+                                         feature_variant=feature_variant,
+                                         batch_size=batch_size, **aug)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs,
+                                                           eta_min=eta_min)
     if azimuth_loss == "tolerance":
         loss_fn = ToleranceHitLoss(T.AZIMUTHS).to(T.DEVICE)
     elif azimuth_loss == "mixed":
-        soft = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
+        soft = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=soft_sigma)
         hit = ToleranceHitLoss(T.AZIMUTHS).to(T.DEVICE)
         loss_fn = lambda logit, target: 0.5 * soft(logit, target) + 0.5 * hit(logit, target)
+    elif azimuth_loss == "soft_hit":
+        loss_fn = SoftExpectedHitLoss(T.AZIMUTHS, soft_sigma, hit_weight).to(T.DEVICE)
     else:
-        loss_fn = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=1.2)
+        loss_fn = T.SoftAzimuthCELoss(azimuths=T.AZIMUTHS, sigma=soft_sigma)
     mirror_index = torch.as_tensor(T.MIRROR_IDX, device=T.DEVICE)
     averager = ModelEMA(model, ema) if ema > 0.0 else None
     step = 0
-    for epoch in range(1, epochs + 1):
+    start_epoch = 0
+    if checkpoint_path is not None:
+        import training_checkpoint as checkpoint
+        if checkpoint_interval < 1:
+            raise ValueError("checkpoint_interval must be positive")
+        contract = checkpoint.contract_for(fit_frame, {
+            "seed": seed, "epochs": epochs, "channels": channels,
+            "config_name": config_name, "azimuth_loss": azimuth_loss,
+            "arch": arch, "freq_keep": freq_keep, "sym_weight": sym_weight,
+            "ema": ema, "time_stride": time_stride, "dropout": dropout,
+            "feature_variant": feature_variant, "aug": aug,
+            "loader": loader_opts(batch_size),
+            "optimizer": {"name": "AdamW", "lr": lr, "weight_decay": weight_decay},
+            "scheduler": {"name": "CosineAnnealingLR", "eta_min": eta_min},
+            "clip_norm": clip_norm, "soft_sigma": soft_sigma,
+            **({"hit_weight": hit_weight} if azimuth_loss == "soft_hit" else {}),
+            "source_sha256": checkpoint.source_hashes([
+                __file__, checkpoint.__file__, engine.__file__, T.__file__]),
+        })
+        if Path(checkpoint_path).exists():
+            start_epoch, step = checkpoint.restore_checkpoint(
+                checkpoint_path, contract, model, optimizer, scheduler, generator, averager)
+            log(f"  [{label}] resumed epoch={start_epoch}; persistent worker RNG restarts")
+    for epoch in range(start_epoch + 1, epochs + 1):
         generator.manual_seed(seed * 1000 + epoch)
         model.train()
         total, count = 0.0, 0
@@ -1356,7 +1476,7 @@ def train_direction(fit_frame, seed, epochs, log, label, channels,
                 loss = loss + sym_weight * consistency
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
             optimizer.step()
             if averager is not None:
                 step += 1
@@ -1366,6 +1486,9 @@ def train_direction(fit_frame, seed, epochs, log, label, channels,
         scheduler.step()
         if epoch % 8 == 0 or epoch == epochs:
             log(f"  [{label}] epoch {epoch:02d}/{epochs} loss={total / count:.4f}")
+        if checkpoint_path is not None and (epoch % checkpoint_interval == 0 or epoch == epochs):
+            checkpoint.save_checkpoint(checkpoint_path, contract, model, optimizer,
+                                       scheduler, epoch, generator, averager, step)
     return averager.module if averager is not None else model
 
 
@@ -1867,6 +1990,14 @@ EXPERIMENTS = {
                                aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_mel128": dict(kind="student", epochs=48, config_name="v4+mel128",
                            aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    # C1a: 학생 입력만 전력 평균으로 바꾼다. 선생의 입력·가중치·KD는 그대로다.
+    "student_mel128_power": dict(kind="student", epochs=48, config_name="v4+mel128",
+                                 mono_mode="power",
+                                 aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
+    # C2: 입력·KD·본체를 유지하고 클래스별 시간 attention만 분리한다.
+    "student_mel128_classattn": dict(kind="student", epochs=48, config_name="v4+mel128",
+                                     class_attention=True,
+                                     aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_mel96": dict(kind="student", epochs=48, config_name="v4+mel96",
                           aug=dict(noise_prob=0.5, snr_range=(10.0, 30.0))),
     "student_noise_eq": dict(kind="student", epochs=48,
@@ -2355,6 +2486,54 @@ EXPERIMENTS = {
 }
 
 
+# -----------------------------------------------------------------------------
+# 방향 하이퍼파라미터 스윕 — 2026-09-23
+#
+# T06(Public 0.77353)의 방향 모델 `direction_attn_576ep`만 깎는다. 클래스 모델 2개와
+# 기하평균 비중 0.55/0.45는 동결이므로 라벨 예측은 T06과 byte-identical하게 남고,
+# 바뀌는 것은 azimuth뿐이다. 즉 제출 하나하나가 방향 축의 깨끗한 A/B다.
+# 각 후보는 기준에서 **키 하나만** 다르다(bs64만 예외: batch를 바꾸면 LR을 같이
+# 재조정하지 않으면 batch 효과와 LR 효과가 섞이므로 sqrt 배율을 함께 적용한다).
+#
+# seed 후보는 **선택용이 아니다.** 같은 설정을 seed만 바꿔 돌려 로컬 지표의 잡음
+# 바닥 sigma_seed를 재고, 다른 후보의 차이가 그보다 큰지 판정하는 데만 쓴다.
+# 여러 seed 중 로컬 최고를 고르는 것은 c16에서 이미 실패한 선택 편향이다.
+# -----------------------------------------------------------------------------
+DIRECTION_HP_BASE = "direction_attn_576ep"
+DIRECTION_HP_SEEDS = {
+    "dhp_seed100": dict(seed_shift=100),
+    "dhp_seed200": dict(seed_shift=200),
+    "dhp_seed300": dict(seed_shift=300),
+}
+DIRECTION_HP_SWEEP = {
+    "dhp_lr1000":   dict(lr=1.0e-3),
+    "dhp_lr2200":   dict(lr=2.2e-3),
+    "dhp_wd3e4":    dict(weight_decay=3e-4),
+    "dhp_wd1e3":    dict(weight_decay=1e-3),
+    "dhp_etamin0":  dict(eta_min=0.0),
+    "dhp_ema9999":  dict(ema=0.9999),
+    "dhp_ep768":    dict(epochs=768),
+    "dhp_ep864":    dict(epochs=864),
+    "dhp_bs64":     dict(batch_size=64, lr=1.5e-3 * 2 ** 0.5),
+    "dhp_sigma09":  dict(soft_sigma=0.9),
+    "dhp_drop25":   dict(dropout=0.25),
+    # 팀원 h1의 손실을 576ep 기준 위에 얹는다. 기준 대비 손실 하나만 다르다.
+    "dhp_hit":      dict(azimuth_loss="soft_hit", hit_weight=1.0),
+}
+for _name, _override in {**DIRECTION_HP_SEEDS, **DIRECTION_HP_SWEEP}.items():
+    if _name in EXPERIMENTS:
+        raise RuntimeError(f"스윕 이름이 기존 실험과 충돌한다: {_name}")
+    _spec = dict(EXPERIMENTS[DIRECTION_HP_BASE])
+    _spec["aug"] = dict(_spec["aug"])
+    unknown = set(_override) - {"seed_shift", "lr", "weight_decay", "eta_min",
+                                "clip_norm", "soft_sigma", "dropout", "batch_size",
+                                "ema", "epochs", "azimuth_loss", "hit_weight"}
+    if unknown:
+        raise RuntimeError(f"{_name}: 배선되지 않은 키 {unknown}")
+    EXPERIMENTS[_name] = {**_spec, **_override}
+del _name, _override, _spec
+
+
 def run_experiment(name: str, folds_to_run):
     spec = EXPERIMENTS[name]
     output = PROJECT_ROOT / "output" / "improve" / name
@@ -2395,13 +2574,17 @@ def run_experiment(name: str, folds_to_run):
                                   weight_decay=spec.get("weight_decay", 1e-4),
                                   config_name=spec.get("config_name", "v4"),
                                   se=spec.get("se", False), teacher_probs=big_probs,
+                                  mono_mode=spec.get("mono_mode", "logmean"),
+                                  class_attention=spec.get("class_attention", False),
                                   **spec["aug"])
             preds = {"class_prob": predict_student(model, val, T.train_audio, "train",
-                                                   spec.get("config_name", "v4"))}
+                                                   spec.get("config_name", "v4"),
+                                                   spec.get("mono_mode", "logmean"))}
         elif kind == "direction":
             cfg = spec.get("config_name", "v4")
             model = train_direction(fit, seed, spec["epochs"], log, f"{name}-f{fold}",
                                     spec["channels"], config_name=cfg,
+                                    checkpoint_path=output / f"fold{fold}_state.pt",
                                     azimuth_loss=spec.get("azimuth_loss", "soft"),
                                     arch=spec.get("arch", "gap"),
                                     freq_keep=spec.get("freq_keep", 1),
@@ -2409,6 +2592,14 @@ def run_experiment(name: str, folds_to_run):
                                     ema=spec.get("ema", 0.0),
                                     time_stride=spec.get("time_stride", 16),
                                     feature_variant=spec.get("feature_variant"),
+                                    lr=spec.get("lr", 1.5e-3),
+                                    weight_decay=spec.get("weight_decay", 1e-4),
+                                    eta_min=spec.get("eta_min", 1e-5),
+                                    clip_norm=spec.get("clip_norm", 5.0),
+                                    soft_sigma=spec.get("soft_sigma", 1.2),
+                                    dropout=spec.get("dropout", 0.15),
+                                    batch_size=spec.get("batch_size"),
+                                    hit_weight=spec.get("hit_weight", 1.0),
                                     **spec["aug"])
             preds = {"az_prob": engine.predict(
                 model, plain_loader(val, T.train_audio, "train", cfg,
@@ -2540,10 +2731,13 @@ def run_full(name: str):
                               weight_decay=spec.get("weight_decay", 1e-4),
                               config_name=spec.get("config_name", "v4"),
                               se=spec.get("se", False), teacher_probs=big_probs,
+                              mono_mode=spec.get("mono_mode", "logmean"),
+                              class_attention=spec.get("class_attention", False),
                               **spec["aug"])
     elif kind == "direction":
         model = train_direction(frame, seed, spec["epochs"], log, f"{name}-full",
                                 spec["channels"], config_name=spec.get("config_name", "v4"),
+                                checkpoint_path=output / "full_state.pt",
                                 azimuth_loss=spec.get("azimuth_loss", "soft"),
                                 arch=spec.get("arch", "gap"),
                                 freq_keep=spec.get("freq_keep", 1),
@@ -2551,6 +2745,14 @@ def run_full(name: str):
                                 ema=spec.get("ema", 0.0),
                                 time_stride=spec.get("time_stride", 16),
                                 feature_variant=spec.get("feature_variant"),
+                                lr=spec.get("lr", 1.5e-3),
+                                weight_decay=spec.get("weight_decay", 1e-4),
+                                eta_min=spec.get("eta_min", 1e-5),
+                                clip_norm=spec.get("clip_norm", 5.0),
+                                soft_sigma=spec.get("soft_sigma", 1.2),
+                                dropout=spec.get("dropout", 0.15),
+                                batch_size=spec.get("batch_size"),
+                                hit_weight=spec.get("hit_weight", 1.0),
                                 **spec["aug"])
     elif kind == "direction_mt":
         model = train_direction_mt(frame, seed, spec["epochs"], log, f"{name}-full",

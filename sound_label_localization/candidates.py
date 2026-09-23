@@ -30,6 +30,8 @@ SOURCES = {
 MMAC = {"v4up": 36.9352, "student": 33.209536, "direction": 28.792692}
 # 해상도·구조를 바꾼 구성원의 실측 연산량
 MMAC_VARIANTS = {"stereo_mel64": 36.9328, "student_mel128": 32.4160,
+                 "student_mel128_power": 32.415968,
+                 "student_mel128_classattn": 32.433920,
                  "direction_mel128": 29.2157, "stereo_interf": 36.9328,
                  "student_interf": 32.4160, "direction_interf": 29.2157,
                  "stereo_bigT": 36.9328, "student_bigT": 32.4160,
@@ -50,11 +52,13 @@ UP_CONFIG = {"stereo_mel64": "v4", "stereo_se": "v4", "stereo_interf": "v4",
              "stereo_mel64_slim": "v4", "stereo_mel128_third": "v4+mel128",
              "stereo_mel128_slim": "v4+mel128"}
 STUDENT_CONFIG = {"student_mel128": "v4+mel128", "student_mel96": "v4+mel96",
+                  "student_mel128_power": "v4+mel128",
+                  "student_mel128_classattn": "v4+mel128",
                   "student_mel128_se": "v4+mel128", "student_interf": "v4+mel128",
                   "student_bigT": "v4+mel128", "student_mt": "v4+mel128",
                   "student_mt_interf": "v4+mel128", "student_mix": "v4+mel128"}
 # 구조 변형: 기본과 다른 클래스를 써야 하는 구성원
-STUDENT_ARCH = {"student_mel128_se": "se"}
+STUDENT_ARCH = {"student_mel128_se": "se", "student_mel128_classattn": "class_attention"}
 DIRECTION_ARCH = {"direction_attn": ("attn", 4), "direction_fk4": ("gap", 4),
                   "direction_fk4_interf2": ("gap", 4), "direction_frame": ("frame", 4), "direction_attn_linild": ("attn", 4),
                   "direction_attnse": ("attnse", 4), "direction_attn_fk8": ("attn", 8)}
@@ -266,11 +270,18 @@ def test_predictions(student: str = "v9", direction: str = "v9", up: str = "v9",
         student_model = improve.MonoSETCN(shape_for(student_config, 1)).to(T.DEVICE)
     else:
         with improve.mono_input_shape(shape_for(student_config, 1)):
-            student_model = B.MonoTCN(0).to(T.DEVICE)
+            factory = (improve.MonoClassAttentionTCN
+                       if STUDENT_ARCH.get(student) == "class_attention" else B.MonoTCN)
+            student_model = factory(0).to(T.DEVICE)
     student_model.load_state_dict(
         torch.load(student_path, map_location=T.DEVICE, weights_only=True))
     hand = torch.zeros(len(ids), 0, device=T.DEVICE)
-    student_class = B.predict(student_model, student_loader, hand, row_of)
+    mono_mode = improve.EXPERIMENTS.get(student, {}).get("mono_mode", "logmean")
+    if mono_mode == "logmean":
+        student_class = B.predict(student_model, student_loader, hand, row_of)
+    else:
+        student_class = improve.predict_student(
+            student_model, test, T.test_audio, "test", student_config, mono_mode)
 
     # --- 방향 전용 ---
     direction_config = DIRECTION_CONFIG.get(direction, "v4")

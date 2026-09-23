@@ -39,7 +39,8 @@ def member_model(name: str):
     if spec["kind"] == "direction":
         model = X.build_direction_model(
             spec["channels"], spec.get("arch", "gap"), spec.get("freq_keep", 1),
-            X.direction_in_channels(spec), spec.get("time_stride", 16))
+            X.direction_in_channels(spec), spec.get("time_stride", 16),
+            spec.get("dropout", 0.15))
         head, mono = "azimuth", False
         shape = (X.direction_in_channels(spec),) + shape[1:]
     else:
@@ -48,7 +49,8 @@ def member_model(name: str):
             import try_cascade_b as B
             B.configure(use_hand=False)
             with X.mono_input_shape((1,) + shape[1:]):
-                model = B.MonoTCN(0)
+                factory = X.MonoClassAttentionTCN if spec.get("class_attention") else B.MonoTCN
+                model = factory(0)
             shape = (1,) + shape[1:]
         else:
             model = X.build_class_model(spec.get("arch", "tcn"), (5,) + shape[1:],
@@ -66,20 +68,19 @@ def member_model(name: str):
             spec.get("feature_variant"))
 
 
-def predict(model, loader, head, mono, tta):
-    import try_cascade_b as B
+def predict(model, loader, head, mono, tta, mono_mode="logmean"):
     out = []
     with torch.inference_mode():
         for batch in loader:
             features = batch["features"].to(T.DEVICE)
-            x = B.to_mono(features) if mono else features
+            x = X.student_features(features, mono_mode) if mono else features
             logits = model(x)
             if head == "azimuth":
                 logits = logits[1]
             probability = torch.softmax(logits, -1)
             if tta:
                 mirrored = T.mirror_features(features)
-                logits2 = model(B.to_mono(mirrored) if mono else mirrored)
+                logits2 = model(X.student_features(mirrored, mono_mode) if mono else mirrored)
                 if head == "azimuth":
                     logits2 = logits2[1]
                 second = torch.softmax(logits2, -1)
@@ -132,7 +133,7 @@ def main():
         total += mmac * passes
         print(f"  클래스 {name:24s} {mmac:7.4f} x{passes} MMAC")
         class_probs.append(predict(model, loader_for(config, variant), head, mono,
-                                   args.class_tta))
+                                   args.class_tta, X.EXPERIMENTS[name].get("mono_mode", "logmean")))
     for name in args.direction:
         model, config, head, mono, mmac, variant = member_model(name)
         passes = 2 if args.direction_tta else 1

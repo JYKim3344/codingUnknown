@@ -1,0 +1,154 @@
+{
+  "name": "dhp_lr2200_full_20260923",
+  "class_weight": 0.55,
+  "decode": "expected",
+  "tta": false,
+  "members": [
+    {
+      "source": "stereo_mel64",
+      "checkpoint": "/home/applemango/workspace/kaggle/sound_label_localization/output/improve/stereo_mel64/full_model.pt",
+      "sha256": "d4d8f1d1094fab6e5147a3163e514e46b84178a391a7ee0ba48f51f25dc42242",
+      "mmac": 36.9328,
+      "spec": {
+        "kind": "stereo_student",
+        "epochs": 48,
+        "config_name": "v4",
+        "aug": {
+          "noise_prob": 0.5,
+          "snr_range": [
+            10.0,
+            30.0
+          ]
+        }
+      }
+    },
+    {
+      "source": "student_mel128",
+      "checkpoint": "/home/applemango/workspace/kaggle/sound_label_localization/output/improve/student_mel128/full_model.pt",
+      "sha256": "1c1868172a4454d94c720eecdac54cd3dc8508c41f7fe99c1ff3f487ae8e0e51",
+      "mmac": 32.415968,
+      "spec": {
+        "kind": "student",
+        "epochs": 48,
+        "config_name": "v4+mel128",
+        "aug": {
+          "noise_prob": 0.5,
+          "snr_range": [
+            10.0,
+            30.0
+          ]
+        }
+      }
+    },
+    {
+      "source": "dhp_lr2200",
+      "checkpoint": "/home/applemango/workspace/kaggle/sound_label_localization/output/improve/dhp_lr2200/full_model.pt",
+      "sha256": "17b071711639d32b291e76321d511a60a33e01dfa6f69686ae5f33db5b306205",
+      "mmac": 29.239304,
+      "spec": {
+        "kind": "direction",
+        "epochs": 576,
+        "channels": [
+          30,
+          46,
+          46,
+          61,
+          61,
+          91,
+          91,
+          122,
+          152
+        ],
+        "config_name": "v4+mel128",
+        "arch": "attn",
+        "freq_keep": 4,
+        "aug": {
+          "roll": true,
+          "noise_prob": 0.5,
+          "snr_range": [
+            10.0,
+            30.0
+          ]
+        },
+        "lr": 0.0022
+      }
+    }
+  ],
+  "public_score": null,
+  "environment": {
+    "python": "3.10.21",
+    "torch": "2.14.0+cu130",
+    "device": "cpu"
+  },
+  "git_head": "e9ce67e9aa061250b13359dc48caecbaec590ae6",
+  "posttraining_recipe": {
+    "candidate": "dhp_lr2200",
+    "changed_parameter": {
+      "lr": 0.0022
+    },
+    "baseline": "direction_attn_576ep",
+    "frozen_class_models": [
+      "stereo_mel64",
+      "student_mel128"
+    ],
+    "class_weight": 0.55,
+    "epoch_count": 576,
+    "fold0_joint_delta": 0.0022177294385899993,
+    "fold0_azimuth5_delta_percentage_points": 0.5833333333333286,
+    "fold0_paired_ci95": [
+      -0.0012807246553499657,
+      0.005649558365075922
+    ],
+    "predeclared_r0_threshold": 0.005100445321996898,
+    "predeclared_threshold_passed": false,
+    "r1_evaluated": false,
+    "selection_note": "User requested the best direction hyperparameter candidate after the original gate failed.",
+    "full_checkpoint_training_rows": 12000,
+    "full_training_status": "release only after all 576 epochs complete",
+    "test_used_for_selection": false
+  },
+  "posttraining_recipe_sha256": "90af8df65c2de632838a8a83868e4e353ede4ecf44bd90674fbd09aef91befd2",
+  "total_mmac_conv2d_linear": 98.58807200000001,
+  "accounting": {
+    "included": "All Conv2d and Linear operations, three full models, one pass per model",
+    "excluded": "STFT/mel features, mono input transforms, normalization, activation, pooling, attention reduction, decoding",
+    "class_input_modes": [
+      "native",
+      "logmean"
+    ]
+  },
+  "checks": {
+    "columns": true,
+    "rows": true,
+    "id_order": true,
+    "id_unique": true,
+    "no_nulls": true,
+    "class_values": true,
+    "azimuth_values": true,
+    "finite_angles": true
+  },
+  "rows": 5000,
+  "label_changes_vs_t06": 0,
+  "azimuth_changes_vs_t06": 1480,
+  "submission": "/home/applemango/workspace/kaggle/sound_label_localization/submission_dhp_lr2200_full_20260923.csv",
+  "submission_sha256": "05e5f8b954670a8f5888114a3a126c9d9b32ab77fe257bc190adcce6e50e95a8",
+  "code_hashes": {
+    "export_direction_candidate.py": "7f91d207a37b6b8abac0eb9c174b6a295a26c4bf7e175de5f5a44da48e41dda6",
+    "direction_head_refit.py": "76f0e1feef271dd6e6f0997642b708cfe4ed0e4c81c05faad1a9d9c5f7419916",
+    "improve_experiments.py": "18ec2d879ac683e1947aeeac26247eade2c1636f6c4ef71dfca3003fe2bff25c",
+    "build_candidate.py": "b140e913bf1f8e4619f81248fb443f592895519a22b33b516742f1dc359432b7",
+    "fusion.py": "4be0925eb227899b72ed5763de5bdf295c93299a7eea33be6c54592170d1676f",
+    "training_checkpoint.py": "dbc39fbbc7aaf61b14d3a2c8bdf97b4f946e7f4a4e81e21e396f91f9c52d254b",
+    "run_public080_gpu.py": "8137f15dd37fa7e25e1096e3bf5d472050ba8273e676f56fdf01b25eadda5c1f",
+    "public080_gpu.ipynb": "508707087cbe7b752fff9c8a4ef9440a00b5a6ef2dcc856ff8c7c07f74525ff2",
+    "output/v9_reproduction/oof/runtime/engine.py": "2f0c4550373ce27d2d6493455df3670815ba72686d4b11ac94197b0fe7f95b51",
+    "output/v9_reproduction/oof/runtime/gunwoo.py": "6c8876527d52235ab96261ae7c4ed75a07b0895acd1a9c4c5b4f355bf06f4707",
+    "output/v9_reproduction/oof/runtime/try_cascade_b.py": "2842e27697ceb6fc3c3fdfa69aae4eb878a307cce5792b217579a30faf9e6712",
+    "output/v9_reproduction/oof/runtime/try_quick.py": "662f52c2c5631935466b18af676fb88397f0adb72f9fa79ecd5754bebdce4687"
+  },
+  "data_hashes": {
+    "train.csv": "50855ee3b1cf19969aa882a62a852bb8dc7166628a5febc1caa8b21817191938",
+    "class_map.csv": "32c9d57228fbc87fc996b192c3bc585f1e75fc6cc953ab3ef4385f49ddb1f873",
+    "sample_submission.csv": "7b50fee673c1a7715fc41d77bd3843222541dade63f91f4b78966846cc9dc2a7"
+  }
+}

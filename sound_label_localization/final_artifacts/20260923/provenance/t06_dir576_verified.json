@@ -1,0 +1,116 @@
+{
+  "name": "t06_dir576_verified",
+  "class_weight": 0.55,
+  "decode": "expected",
+  "tta": false,
+  "members": [
+    {
+      "source": "stereo_mel64",
+      "checkpoint": "/home/applemango/workspace/kaggle/sound_label_localization/output/improve/stereo_mel64/full_model.pt",
+      "sha256": "d4d8f1d1094fab6e5147a3163e514e46b84178a391a7ee0ba48f51f25dc42242",
+      "mmac": 36.9328,
+      "spec": {
+        "kind": "stereo_student",
+        "epochs": 48,
+        "config_name": "v4",
+        "aug": {
+          "noise_prob": 0.5,
+          "snr_range": [
+            10.0,
+            30.0
+          ]
+        }
+      }
+    },
+    {
+      "source": "student_mel128",
+      "checkpoint": "/home/applemango/workspace/kaggle/sound_label_localization/output/improve/student_mel128/full_model.pt",
+      "sha256": "1c1868172a4454d94c720eecdac54cd3dc8508c41f7fe99c1ff3f487ae8e0e51",
+      "mmac": 32.415968,
+      "spec": {
+        "kind": "student",
+        "epochs": 48,
+        "config_name": "v4+mel128",
+        "aug": {
+          "noise_prob": 0.5,
+          "snr_range": [
+            10.0,
+            30.0
+          ]
+        }
+      }
+    },
+    {
+      "source": "direction_attn_576ep",
+      "checkpoint": "/home/applemango/workspace/kaggle/sound_label_localization/output/improve/direction_attn_576ep/full_model.pt",
+      "sha256": "52476d59eccd8df8223600821991bb0bb8355b148d1548fb19314259dc28d104",
+      "mmac": 29.239304,
+      "spec": {
+        "kind": "direction",
+        "epochs": 576,
+        "channels": [
+          30,
+          46,
+          46,
+          61,
+          61,
+          91,
+          91,
+          122,
+          152
+        ],
+        "config_name": "v4+mel128",
+        "arch": "attn",
+        "freq_keep": 4,
+        "aug": {
+          "roll": true,
+          "noise_prob": 0.5,
+          "snr_range": [
+            10.0,
+            30.0
+          ]
+        }
+      }
+    }
+  ],
+  "public_score": null,
+  "environment": {
+    "python": "3.10.21",
+    "torch": "2.14.0+cu130",
+    "device": "cpu"
+  },
+  "git_head": "f0c92ad1bd81f317175ec60974ad389a802ae88c",
+  "total_mmac_conv2d_linear": 98.58807200000001,
+  "accounting": {
+    "included": "All Conv2d and Linear operations, three full models, one pass per model",
+    "excluded": "STFT/mel features, normalization, activation, pooling, attention reduction, decoding",
+    "extra_inference_operations_vs_source": 0
+  },
+  "checks": {
+    "columns": true,
+    "rows": true,
+    "id_order": true,
+    "id_unique": true,
+    "no_nulls": true,
+    "class_values": true,
+    "azimuth_values": true,
+    "finite_angles": true
+  },
+  "rows": 5000,
+  "label_changes_vs_t06": 0,
+  "azimuth_changes_vs_t06": 2,
+  "submission": "/home/applemango/workspace/kaggle/sound_label_localization/submission_t06_dir576_verified.csv",
+  "submission_sha256": "e3086ec5b658f5ecbb7c5ecdc95b720e0b9c092511c205474fe76684d60486b6",
+  "code_hashes": {
+    "export_direction_candidate.py": "bd4c775a9089256110278d72bda25efb9c128ee6cfa3f329e29339a0eb1f53f5",
+    "direction_head_refit.py": "76f0e1feef271dd6e6f0997642b708cfe4ed0e4c81c05faad1a9d9c5f7419916",
+    "improve_experiments.py": "4dd6556d7663dc943d017a581fdcb5dd44eddfba65143dece7769bb33169b70f",
+    "build_candidate.py": "832f4fbf4c4a40809c015932fe0192d819904cb3379615ca2adcb5d4895c876c",
+    "fusion.py": "4be0925eb227899b72ed5763de5bdf295c93299a7eea33be6c54592170d1676f"
+  },
+  "data_hashes": {
+    "train.csv": "50855ee3b1cf19969aa882a62a852bb8dc7166628a5febc1caa8b21817191938",
+    "class_map.csv": "32c9d57228fbc87fc996b192c3bc585f1e75fc6cc953ab3ef4385f49ddb1f873",
+    "sample_submission.csv": "7b50fee673c1a7715fc41d77bd3843222541dade63f91f4b78966846cc9dc2a7"
+  }
+}

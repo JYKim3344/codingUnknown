@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import random
 from pathlib import Path
@@ -128,18 +129,24 @@ class StressDataset(Dataset):
 def load_members(student, direction, up, fold):
     """후보 세 구성원의 fold 가중치를 올린다."""
     import try_cascade_b as B
-    scfg = candidates.STUDENT_CONFIG.get(student, "v4")
-    dcfg = candidates.DIRECTION_CONFIG.get(direction, "v4")
+    sspec = X.EXPERIMENTS[student]
+    dspec = X.EXPERIMENTS[direction]
+    scfg = sspec.get("config_name", "v4")
+    dcfg = dspec.get("config_name", "v4")
     ucfg = candidates.UP_CONFIG.get(up, "v4")
     shape = X.student_input_shape(scfg)
     B.configure(use_hand=False)
     with X.mono_input_shape(shape):
-        student_model = B.MonoTCN(0).to(T.DEVICE)
+        factory = X.MonoClassAttentionTCN if sspec.get("class_attention") else B.MonoTCN
+        student_model = factory(0).to(T.DEVICE)
     student_model.load_state_dict(torch.load(
         X.IMPROVE_ROOT / student / f"fold{fold}_model.pt",
         map_location=T.DEVICE, weights_only=True))
-    slim = tuple(int(round(c * 0.95)) for c in T.DEFAULT_CHANNELS)
-    direction_model = engine.SpatialCNN(5, slim, 1, None).to(T.DEVICE)
+    if dspec.get("feature_variant") or X.direction_in_channels(dspec) != 5:
+        raise ValueError("이 stress 데이터셋은 표준 5채널 방향 입력만 지원한다")
+    direction_model = X.build_direction_model(
+        dspec["channels"], dspec.get("arch", "gap"), dspec.get("freq_keep", 1),
+        time_stride=dspec.get("time_stride", 16)).to(T.DEVICE)
     direction_model.load_state_dict(torch.load(
         X.IMPROVE_ROOT / direction / f"fold{fold}_model.pt",
         map_location=T.DEVICE, weights_only=True))
@@ -160,9 +167,16 @@ def main():
     parser.add_argument("--labels", nargs="*", default=None)
     parser.add_argument("--folds", default="0")
     parser.add_argument("--limit", type=int, default=600)
+    parser.add_argument("--per-cell", type=int, default=0,
+                        help="클래스×각도별 표본 수. 지정하면 limit 대신 균형 부분집합을 사용한다")
+    parser.add_argument("--conditions", nargs="*", choices=[c[0] for c in CONDITIONS])
+    parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "output" / "candidate_stress")
+    parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--class-weight", type=float, default=0.55)
     args = parser.parse_args()
+    torch.set_num_threads(args.threads)
+    selected_conditions = [c for c in CONDITIONS if not args.conditions or c[0] in args.conditions]
     folds = [int(f) for f in args.folds.split(",") if f]
     labels = args.labels or [f"{m[0]}|{m[1]}|{m[2]}" for m in args.members]
 
@@ -172,23 +186,33 @@ def main():
     for fold in folds:
         validation = frame[fold_of == fold].reset_index(drop=True)
         pool = frame[fold_of != fold].reset_index(drop=True)
-        if args.limit:
+        if args.per_cell:
+            validation = validation.groupby(["sound_class", "azimuth"], sort=False).head(
+                args.per_cell).reset_index(drop=True)
+        elif args.limit:
             validation = validation.head(args.limit)
         truth_class = validation["sound_class"].astype(str).to_numpy()
         truth_azimuth = validation["azimuth"].astype(float).to_numpy()
         loaded = {label: load_members(*members, fold)
                   for label, members in zip(labels, args.members)}
-        for name, kind, params, seen in CONDITIONS:
+        modes = {label: X.EXPERIMENTS[members[0]].get("mono_mode", "logmean")
+                 for label, members in zip(labels, args.members)}
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / f"fold{fold}_contract.json").write_text(json.dumps({
+            "validation_ids": validation.id.tolist(), "pool_ids": pool.id.tolist(),
+            "conditions": selected_conditions, "seed": args.seed, "members": args.members,
+            "labels": labels, "class_weight": args.class_weight,
+            "test_used": False}, indent=2), encoding="utf-8")
+        for name, kind, params, seen in selected_conditions:
             loader = DataLoader(StressDataset(validation, kind, params, args.seed, pool),
                                 shuffle=False, **engine.LOADER_OPTS)
             store = {label: {"student": [], "dir": [], "up": []} for label in labels}
-            import try_cascade_b as B
             with torch.inference_mode():
                 for batch in loader:
                     feats = {k: batch[k].to(T.DEVICE) for k in ("v4", "v4+mel128")}
                     for label, ((sm, scfg), (dm, dcfg), (um, ucfg)) in loaded.items():
                         store[label]["student"].append(torch.softmax(
-                            sm(B.to_mono(feats[scfg])), -1).cpu().numpy())
+                            sm(X.student_features(feats[scfg], modes[label])), -1).cpu().numpy())
                         store[label]["dir"].append(torch.softmax(
                             dm(feats[dcfg])[1], -1).cpu().numpy())
                         store[label]["up"].append(torch.softmax(
@@ -211,11 +235,11 @@ def main():
                       flush=True)
 
     table = pd.DataFrame(rows)
-    output = PROJECT_ROOT / "output" / "candidate_stress"
+    output = args.output
     output.mkdir(parents=True, exist_ok=True)
     table.to_csv(output / "stress_results.csv", index=False)
-    order = [c[0] for c in CONDITIONS]
-    seen_of = {c[0]: c[3] for c in CONDITIONS}
+    order = [c[0] for c in selected_conditions]
+    seen_of = {c[0]: c[3] for c in selected_conditions}
     for metric in ("joint", "class", "within_5"):
         pivot = table.pivot_table(index="condition", columns="model", values=metric)
         pivot = pivot.reindex(order)

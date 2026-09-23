@@ -1,0 +1,76 @@
+{
+  "date": "2026-09-23",
+  "competition": "2026-csu-sw-ai-challenge",
+  "selected_submissions": [
+    {
+      "file": "h1_submission.csv",
+      "public_score": 0.7766,
+      "sha256": "5bc6979b6401f2c2c537b4938cf3434dfec862d0b0aabfb6bba0fa0b339a36d3",
+      "rows": 5000,
+      "source_git": "2d5bb283aa53a206961d43654de0f0d394884d0d:sound_label_localization/work/out/h1_submission.csv"
+    },
+    {
+      "file": "submission_r82_h1_20260923.csv",
+      "public_score": 0.77636,
+      "sha256": "b6332444a210cdb02ce33389d9256fcfba49b8fa8a0725586cd352145d06eb47",
+      "rows": 5000
+    },
+    {
+      "file": "submission_r84_h1_20260923.csv",
+      "public_score": 0.77506,
+      "sha256": "1a32e91cabe250c738f25a60301d6cdf6e1a611f623306244396ddd7bac0603a",
+      "rows": 5000
+    }
+  ],
+  "weights": {
+    "stereo_mel64.pt": {
+      "sha256": "d4d8f1d1094fab6e5147a3163e514e46b84178a391a7ee0ba48f51f25dc42242",
+      "bytes": 916755,
+      "source": "output/improve/stereo_mel64/full_model.pt"
+    },
+    "student_mel128.pt": {
+      "sha256": "1c1868172a4454d94c720eecdac54cd3dc8508c41f7fe99c1ff3f487ae8e0e51",
+      "bytes": 1157907,
+      "source": "output/improve/student_mel128/full_model.pt"
+    },
+    "r82_dual_window.pt": {
+      "sha256": "dc42aee75ba396d2c3ed796515dc12465ce930b29b13f9030f538a031d915e98",
+      "bytes": 1161236,
+      "source": "output/improve/r82_dual_window/full_model.pt"
+    },
+    "r84_dual_stats.pt": {
+      "sha256": "a7786f7982b66b39219487881eb188345eb3d655614fcd8f38355cf52b605482",
+      "bytes": 1164308,
+      "source": "output/improve/r84_dual_stats/full_model.pt"
+    },
+    "dhp_lr2200_full.pt": {
+      "sha256": "17b071711639d32b291e76321d511a60a33e01dfa6f69686ae5f33db5b306205",
+      "bytes": 374333,
+      "source": "output/improve/dhp_lr2200/full_model.pt"
+    },
+    "h1_direction_full_model.pt": {
+      "sha256": "1e22a7e906176f6f7eb5f86f39c6ef10e048a8b9ca92a6bb019f9c78ccc90e84",
+      "bytes": 378823,
+      "source_git": "2d5bb283aa53a206961d43654de0f0d394884d0d:sound_label_localization/work/out/h1_direction_full_model.pt"
+    }
+  },
+  "research_submission": {
+    "submission_dhp_lr2200_partial_e512_20260923.csv": {
+      "public_score": 0.77193,
+      "sha256": "026ae3392b2f3728e49a265c660eddc06790a86004892df651cbc926a89329d9",
+      "rows": 5000
+    },
+    "submission_dhp_lr2200_full_20260923.csv": {
+      "public_score": null,
+      "sha256": "05e5f8b954670a8f5888114a3a126c9d9b32ab77fe257bc190adcce6e50e95a8",
+      "rows": 5000
+    }
+  },
+  "score_source": "Kaggle competition submissions API, read-only, 2026-09-24 KST",
+  "provenance": {
+    "dhp_lr2200_full_20260923.json": "d6b7951465371d166ae8aaae4bfafce2d4b7b5a4f4ce0346084f6288da6813dd",
+    "r82_h1_20260923.json": "52c7232ba6f9e77f25f86544ec0a483ba4763092862b13d8c4b321bfe102c597",
+    "r84_h1_20260923.json": "dde7a481589ec028495aa36652f0b6b0ca8fc519dedb344de6708e5ff2f39402",
+    "t06_dir576_verified.json": "1b8bdf93b1363671e7a72305b04a27fd98f90af7839964157c47c3ba89c242d7"
+  }
+}
